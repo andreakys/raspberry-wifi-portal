@@ -98,6 +98,30 @@ class HotspotRecoveryPolicyTests(unittest.TestCase):
         )
         self.assertEqual(decision.action, "retry-client")
 
+    def test_single_radio_postpones_retry_while_portal_is_in_use(self) -> None:
+        decision = decide_hotspot_recovery(
+            self.observation(
+                managed_wifi_client_configured=True,
+                seconds_since_client_retry=900,
+                hotspot_in_use=True,
+            ),
+            self.timings,
+        )
+        self.assertEqual(decision.action, "none")
+        self.assertEqual(decision.reason, "hotspot-in-use")
+
+    def test_portal_use_does_not_block_stop_with_separate_radios(self) -> None:
+        decision = decide_hotspot_recovery(
+            self.observation(
+                wifi_client_healthy=True,
+                has_separate_wifi_interfaces=True,
+                wifi_client_stable_for=30,
+                hotspot_in_use=True,
+            ),
+            self.timings,
+        )
+        self.assertEqual(decision.action, "stop-hotspot")
+
     def test_single_radio_without_managed_profile_keeps_hotspot(self) -> None:
         decision = decide_hotspot_recovery(
             self.observation(managed_wifi_client_configured=False),

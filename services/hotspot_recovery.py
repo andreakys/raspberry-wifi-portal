@@ -40,6 +40,7 @@ class RecoveryObservation:
     last_access_kind: str | None
     manual_hold_remaining: int
     protected_reason: str | None = None
+    hotspot_in_use: bool = False
 
 
 @dataclass(frozen=True)
@@ -153,6 +154,18 @@ def _decide_while_hotspot_active(
         not observation.has_separate_wifi_interfaces
         and observation.managed_wifi_client_configured
     ):
+        if observation.hotspot_in_use:
+            # Someone is using the portal through Pi-Setup: switching the
+            # shared radio to the saved network would drop their page.
+            return RecoveryDecision(
+                action="none",
+                state="hotspot-active",
+                reason="hotspot-in-use",
+                message=(
+                    "Pi-Setup in uso: il tentativo sulla rete salvata e' rimandato "
+                    "finche' il portale resta aperto."
+                ),
+            )
         retry_elapsed = (
             observation.seconds_since_client_retry
             if observation.seconds_since_client_retry is not None

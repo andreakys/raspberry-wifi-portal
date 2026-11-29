@@ -11,7 +11,7 @@
 
 ## VT Network Manager
 
-Versione documento: 1.19.1
+Versione documento: 1.20.0
 Data: 30 luglio 2026
 
 ## 1. Scopo
@@ -504,7 +504,7 @@ Se la radio selezionata sta gestendo anche l'hotspot, per esempio `wlan0`, il po
 
 Se accedi al portale da un PC collegato via cavo LAN, lo stesso pulsante spegne l'hotspot per pochi secondi quando necessario, cerca le reti e aggiorna la lista restando raggiungibile tramite LAN.
 
-Nota versione: dalla versione `1.16.0`, Pi-Setup viene spento automaticamente dopo una via di accesso stabile e i profili tornano su wlan0 se il dongle viene rimosso. Dalla versione `1.15.0`, con entrambe le radio presenti, wlan1 e' obbligatoria per il client.
+Nota versione: dalla versione `1.20.0`, con la sola wlan0 il portale non spegne Pi-Setup per riprovare la rete salvata mentre lo stai usando dal telefono: il tentativo viene rimandato di qualche minuto dopo l'ultimo utilizzo. Se una nuova configurazione Wi-Fi fallisce, il profilo salvato in precedenza resta intatto. Dalla versione `1.16.0`, Pi-Setup viene spento automaticamente dopo una via di accesso stabile e i profili tornano su wlan0 se il dongle viene rimosso. Dalla versione `1.15.0`, con entrambe le radio presenti, wlan1 e' obbligatoria per il client.
 
 Quando `Scansiona reti` deve interrompere temporaneamente l'hotspot:
 

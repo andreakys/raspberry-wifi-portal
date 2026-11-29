@@ -11,6 +11,10 @@ EnvironmentFile=-/etc/raspberry-wifi-portal/portal.env
 ExecStart=/opt/raspberry-wifi-portal/.venv/bin/python /opt/raspberry-wifi-portal/app.py
 Restart=on-failure
 RestartSec=4
+# The recovery monitor notifies systemd after every completed cycle.
+# If it hangs for longer than WatchdogSec, systemd restarts the service.
+NotifyAccess=main
+WatchdogSec=300
 
 [Install]
 WantedBy=multi-user.target

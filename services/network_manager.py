@@ -35,26 +35,90 @@ DISCONNECTED_DEVICE_STATES = {"disconnected", "unavailable", "failed", "deactiva
 WIFI_CONNECTION_TYPES = {"wifi", "802-11-wireless", "wireless"}
 ETHERNET_CONNECTION_TYPES = {"ethernet", "802-3-ethernet", "wired"}
 MANAGED_CONNECTION_PREFIX = "setup-"
+TEMPORARY_CONNECTION_SUFFIX = "-prova"
+DEFAULT_NMCLI_TIMEOUT_SECONDS = 20
+SECRET_SETTING_NAMES = {
+    "wifi-sec.psk",
+    "802-11-wireless-security.psk",
+    "802-1x.password",
+    "802-1x.private-key-password",
+}
+REDACTED_VALUE = "***"
+
+
+def _secret_values(args: tuple[str, ...]) -> list[str]:
+    """Return the values that follow a secret setting name in an nmcli call."""
+    secrets: list[str] = []
+    for index, arg in enumerate(args[:-1]):
+        if arg in SECRET_SETTING_NAMES and args[index + 1]:
+            secrets.append(args[index + 1])
+    return secrets
+
+
+def _redact(text: str, secrets: list[str]) -> str:
+    for secret in sorted(secrets, key=len, reverse=True):
+        text = text.replace(secret, REDACTED_VALUE)
+    return text
+
+
+def _command_summary(args: tuple[str, ...]) -> str:
+    """Describe an nmcli call without its values, which may contain secrets."""
+    words = [arg for arg in args if not arg.startswith("-")][:2]
+    return " ".join(["nmcli", *words])
 
 
 class NetworkManagerService:
     def __init__(self, config: PortalConfig) -> None:
         self.config = config
 
-    def _run_nmcli(self, *args: str, check: bool = True, timeout: int | None = None) -> subprocess.CompletedProcess[str]:
-        completed = subprocess.run(
-            ["nmcli", *args],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
+    def _default_nmcli_timeout(self) -> int:
+        return int(
+            getattr(
+                self.config,
+                "nmcli_timeout_seconds",
+                DEFAULT_NMCLI_TIMEOUT_SECONDS,
+            )
         )
+
+    def _run_nmcli(self, *args: str, check: bool = True, timeout: int | None = None) -> subprocess.CompletedProcess[str]:
+        """Run nmcli with a bounded duration.
+
+        Every failure, including a timeout or a missing nmcli binary, is
+        raised as NetworkManagerError so callers and background threads only
+        have one exception type to handle. Secret values never appear in the
+        error message, stderr or stdout carried by the exception.
+        """
+        effective_timeout = timeout if timeout is not None else self._default_nmcli_timeout()
+        summary = _command_summary(args)
+        secrets = _secret_values(args)
+        try:
+            completed = subprocess.run(
+                ["nmcli", *args],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=effective_timeout,
+            )
+        except subprocess.TimeoutExpired as error:
+            raise NetworkManagerError(
+                f"{summary}: nessuna risposta da NetworkManager entro {effective_timeout} secondi.",
+            ) from error
+        except OSError as error:
+            raise NetworkManagerError(f"{summary}: impossibile eseguire nmcli ({error}).") from error
+
+        if secrets:
+            completed = subprocess.CompletedProcess(
+                completed.args,
+                completed.returncode,
+                stdout=_redact(completed.stdout or "", secrets),
+                stderr=_redact(completed.stderr or "", secrets),
+            )
 
         if check and completed.returncode != 0:
             raise NetworkManagerError(
-                f"nmcli command failed: {' '.join(args)}",
-                stderr=completed.stderr.strip(),
-                stdout=completed.stdout.strip(),
+                f"{summary}: comando non riuscito.",
+                stderr=(completed.stderr or "").strip(),
+                stdout=(completed.stdout or "").strip(),
             )
 
         return completed
@@ -77,7 +141,7 @@ class NetworkManagerService:
                 check=False,
                 timeout=10,
             )
-        except subprocess.TimeoutExpired:
+        except NetworkManagerError:
             return False
         return result.returncode == 0 and result.stdout.strip().lower() == "full"
 
@@ -365,7 +429,7 @@ class NetworkManagerService:
                         visible_signals.get(ssid, 0),
                         signal,
                     )
-        except (NetworkManagerError, subprocess.TimeoutExpired):
+        except NetworkManagerError:
             pass
 
         for candidate in candidates:
@@ -413,7 +477,7 @@ class NetworkManagerService:
                     check=False,
                     timeout=attempt_timeout,
                 )
-            except subprocess.TimeoutExpired:
+            except NetworkManagerError:
                 continue
             if result.returncode == 0:
                 return connection_name
@@ -833,12 +897,14 @@ class NetworkManagerService:
 
         target_interface = self._target_wifi_interface(payload)
         connection_name = self._connection_name_for(payload["ssid"])
-
-        if self._connection_exists(connection_name):
-            self._run_nmcli("connection", "delete", connection_name, check=False)
+        # The new settings are tried on a temporary profile first: an existing
+        # profile with the same name is replaced only once the new one works,
+        # so a mistyped password never destroys a working configuration.
+        trial_name = f"{connection_name}{TEMPORARY_CONNECTION_SUFFIX}"
+        shared_wifi_interface = self.config.hotspot_interface == target_interface
 
         try:
-            shared_wifi_interface = self.config.hotspot_interface == target_interface
+            self._delete_connection_quietly(trial_name)
             if shared_wifi_interface:
                 self.stop_hotspot()
 
@@ -850,53 +916,82 @@ class NetworkManagerService:
                 "ifname",
                 target_interface,
                 "con-name",
-                connection_name,
+                trial_name,
                 "ssid",
                 payload["ssid"],
             )
 
             if payload.get("hidden") == "on":
-                self._run_nmcli("connection", "modify", connection_name, "802-11-wireless.hidden", "yes")
+                self._run_nmcli("connection", "modify", trial_name, "802-11-wireless.hidden", "yes")
 
             security_mode = payload["security_mode"]
             if security_mode == "open":
                 pass
             elif security_mode == "psk":
-                self._configure_psk(connection_name, payload)
+                self._configure_psk(trial_name, payload)
             elif security_mode == "enterprise":
-                self._configure_enterprise(connection_name, payload)
+                self._configure_enterprise(trial_name, payload)
 
             self._run_nmcli(
                 "connection",
                 "up",
-                connection_name,
+                trial_name,
                 "ifname",
                 target_interface,
                 timeout=self.config.connection_wait_seconds,
             )
-
-            connectivity = self.connectivity()
-            if connectivity in {"connected", "connected (site only)", "full", "limited", "portal"}:
-                return ConfigureResult(
-                    success=True,
-                    message="Connessione Wi-Fi configurata correttamente.",
-                    connection_name=connection_name,
-                    connectivity=connectivity,
-                    interface=target_interface,
-                )
-
-            return ConfigureResult(
-                success=True,
-                message="Connessione attivata, ma la connettivita' Internet e' limitata o richiede un portale.",
-                connection_name=connection_name,
-                connectivity=connectivity,
-                interface=target_interface,
-            )
         except NetworkManagerError as error:
-            self._run_nmcli("connection", "delete", connection_name, check=False)
-            self.ensure_hotspot()
-            detail = error.stderr or error.stdout or "Errore sconosciuto di NetworkManager."
+            self._delete_connection_quietly(trial_name)
+            if shared_wifi_interface:
+                self._restore_hotspot_quietly()
+            detail = error.stderr or error.stdout or str(error) or "Errore sconosciuto di NetworkManager."
             return ConfigureResult(success=False, message=detail, connection_name=connection_name, interface=target_interface)
+
+        final_name = self._promote_trial_connection(trial_name, connection_name)
+        connectivity = self._connectivity_or_unknown()
+        if connectivity in CONNECTED_CONNECTIVITY_STATES:
+            message = "Connessione Wi-Fi configurata correttamente."
+        else:
+            message = "Connessione attivata, ma la connettivita' Internet e' limitata o richiede un portale."
+        return ConfigureResult(
+            success=True,
+            message=message,
+            connection_name=final_name,
+            connectivity=connectivity,
+            interface=target_interface,
+        )
+
+    def _promote_trial_connection(self, trial_name: str, connection_name: str) -> str:
+        """Give a working trial profile its final name, replacing the old one."""
+        try:
+            if self._connection_exists(connection_name):
+                self._run_nmcli("connection", "delete", connection_name)
+            self._run_nmcli("connection", "modify", trial_name, "connection.id", connection_name)
+        except NetworkManagerError:
+            # The connection is up and saved: keep it under the trial name
+            # rather than reporting a failure for a working network.
+            return trial_name
+        return connection_name
+
+    def _delete_connection_quietly(self, connection_name: str) -> None:
+        try:
+            if self._connection_exists(connection_name):
+                self._run_nmcli("connection", "delete", connection_name, check=False)
+        except NetworkManagerError:
+            pass
+
+    def _restore_hotspot_quietly(self) -> None:
+        try:
+            self.ensure_hotspot()
+        except NetworkManagerError:
+            # The recovery monitor retries on its next cycle.
+            pass
+
+    def _connectivity_or_unknown(self) -> str:
+        try:
+            return self.connectivity()
+        except NetworkManagerError:
+            return "unknown"
 
     def validate_configuration(self, payload: dict[str, str]) -> str | None:
         return self._validate_payload(payload)

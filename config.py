@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 
-APP_VERSION = "1.19.1"
+APP_VERSION = "1.20.0"
 DEFAULT_PORTAL_TITLE = "VT Network Manager"
 DEFAULT_COMPANY_NAME = "Visualtronics s.a.s."
 DEFAULT_COMPANY_ADDRESS = "Via Galimberti, 75/2 - 10040 Piobesi Torinese"
@@ -43,6 +43,7 @@ class PortalConfig:
     )
     hotspot_address: str = _env("HOTSPOT_ADDRESS", "192.168.4.1/24")
     connection_wait_seconds: int = int(os.getenv("CONNECTION_WAIT_SECONDS", "45"))
+    nmcli_timeout_seconds: int = int(os.getenv("NMCLI_TIMEOUT_SECONDS", "20"))
     portal_title: str = _env("PORTAL_TITLE", DEFAULT_PORTAL_TITLE)
     app_version: str = _env("APP_VERSION", APP_VERSION)
     company_name: str = _env("COMPANY_NAME", DEFAULT_COMPANY_NAME)
@@ -66,6 +67,8 @@ class PortalConfig:
     )
     hotspot_minimum_up_seconds: int = int(os.getenv("HOTSPOT_MINIMUM_UP_SECONDS", "30"))
     manual_hotspot_hold_seconds: int = int(os.getenv("MANUAL_HOTSPOT_HOLD_SECONDS", "600"))
+    hotspot_activity_hold_seconds: int = int(os.getenv("HOTSPOT_ACTIVITY_HOLD_SECONDS", "180"))
+    provisioning_max_seconds: int = int(os.getenv("PROVISIONING_MAX_SECONDS", "300"))
     network_status_tcp_enabled: bool = _bool_from_env("NETWORK_STATUS_TCP_ENABLED", True)
     network_status_tcp_port: int = int(os.getenv("NETWORK_STATUS_TCP_PORT", "6001"))
     network_status_tcp_interval_seconds: int = int(

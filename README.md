@@ -277,7 +277,7 @@ Se accedi dal PC tramite cavo LAN, lo stesso pulsante puo' spegnere temporaneame
 
 Per capire se hai una seconda interfaccia Wi-Fi, guarda il riquadro `Interfacce Wi-Fi` in alto: `1` indica solo la radio della scheda, `2` con nomi come `wlan0, wlan1` indica anche un dongle USB. Quando entrambe sono presenti, il portale seleziona automaticamente `wlan1` per scansione e connessione finale e riserva `wlan0` all'hotspot.
 
-Se con entrambe le radio il form permette ancora di usare `wlan0` per il client, verifica che il portale mostri almeno la versione `1.15.0`. La versione `1.16.0` aggiunge la gestione automatica di accensione e spegnimento di `Pi-Setup`; la `1.17.0` aggiunge i PDF diretti e i collegamenti QR cliccabili; la `1.18.0` mostra i MAC address delle interfacce.
+Se con entrambe le radio il form permette ancora di usare `wlan0` per il client, verifica che il portale mostri almeno la versione `1.15.0`. La versione `1.16.0` aggiunge la gestione automatica di accensione e spegnimento di `Pi-Setup`; la `1.17.0` aggiunge i PDF diretti e i collegamenti QR cliccabili; la `1.18.0` mostra i MAC address delle interfacce. La `1.20.0` rende il servizio piu' robusto: timeout su ogni comando `nmcli`, watchdog systemd, profilo Wi-Fi esistente conservato se la nuova configurazione fallisce, password mai mostrate nei messaggi d'errore, nessun tentativo automatico sulla rete salvata mentre un tecnico usa il portale via `Pi-Setup`.
 
 ### 4. Provisioning
 
@@ -311,6 +311,8 @@ Il backend crea una nuova connessione `NetworkManager`, restituisce subito una p
 | `HOTSPOT_PASSWORD` | `ChangeMe123!` | Password WPA dell'hotspot |
 | `HOTSPOT_ADDRESS` | `192.168.4.1/24` | IP del Raspberry in modalita' AP |
 | `CONNECTION_WAIT_SECONDS` | `45` | Timeout per tentativo connessione |
+| `NMCLI_TIMEOUT_SECONDS` | `20` | Tempo massimo di ogni altro comando `nmcli`; oltre, il comando viene considerato fallito |
+| `PROVISIONING_MAX_SECONDS` | `300` | Oltre questo tempo una configurazione Wi-Fi non blocca piu' la gestione automatica dell'hotspot |
 | `AUTO_RECOVERY_ENABLED` | `true` | Attiva il monitor automatico di recovery hotspot |
 | `RECOVERY_CHECK_INTERVAL_SECONDS` | `5` | Frequenza dei controlli di stato rete |
 | `BOOT_CONNECTION_GRACE_SECONDS` | `75` | Attesa al boot prima di considerare fallita la connessione iniziale |
@@ -323,6 +325,7 @@ Il backend crea una nuova connessione `NetworkManager`, restituisce subito una p
 | `HOTSPOT_CLIENT_RETRY_INTERVAL_SECONDS` | `300` | Intervallo dei tentativi Wi-Fi con la sola `wlan0` |
 | `HOTSPOT_MINIMUM_UP_SECONDS` | `30` | Tempo minimo di permanenza dell'hotspot dopo l'attivazione |
 | `MANUAL_HOTSPOT_HOLD_SECONDS` | `600` | Durata del mantenimento manuale di `Pi-Setup` |
+| `HOTSPOT_ACTIVITY_HOLD_SECONDS` | `180` | Con la sola `wlan0`, rimanda i tentativi sulla rete salvata finche' il portale e' stato usato via `Pi-Setup` in questo intervallo |
 | `NETWORK_STATUS_TCP_ENABLED` | `true` | Abilita il server TCP locale di stato rete |
 | `NETWORK_STATUS_TCP_PORT` | `6001` | Porta TCP in ascolto solo su `127.0.0.1` |
 | `NETWORK_STATUS_TCP_INTERVAL_SECONDS` | `30` | Intervallo tra due messaggi per i client collegati |
@@ -587,7 +590,7 @@ grep -E 'PORTAL_TITLE|APP_VERSION' /etc/raspberry-wifi-portal/portal.env
 sudo systemctl restart raspberry-wifi-portal.service
 ```
 
-Il portale aggiornato mostra un badge `Versione 1.19.1`, il logo e i contatti Visualtronics, lo stato `Gestione automatica hotspot`, i comandi `Attiva 10 min` e `Spegni`, temperatura, MAC address e i pulsanti `Scarica PDF`. Con due radio, wlan1 e' selezionata automaticamente e wlan0 appare riservata all'hotspot. Se non trovi queste funzioni, il servizio sta ancora usando una copia precedente o non e' stato reinstallato/riavviato.
+Il portale aggiornato mostra un badge `Versione 1.20.0`, il logo e i contatti Visualtronics, lo stato `Gestione automatica hotspot`, i comandi `Attiva 10 min` e `Spegni`, temperatura, MAC address e i pulsanti `Scarica PDF`. Con due radio, wlan1 e' selezionata automaticamente e wlan0 appare riservata all'hotspot. Se non trovi queste funzioni, il servizio sta ancora usando una copia precedente o non e' stato reinstallato/riavviato.
 
 ## Aggiornamento da archivio
 

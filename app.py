@@ -32,6 +32,7 @@ from services.network_manager import (
     NetworkManagerService,
 )
 from services.network_status_tcp import NetworkStatusTcpServer, build_network_status_line
+from services import systemd_notify
 from services.scan_policy import (
     can_pause_hotspot_without_losing_page,
     hotspot_blocks_scan,
@@ -79,6 +80,8 @@ recovery_runtime = {
     "lan_connected_since": None,
     "hotspot_active_since": None,
     "last_client_retry_at": None,
+    "last_hotspot_request_at": None,
+    "provisioning_started_at": None,
 }
 recovery_timings = RecoveryTimings(
     wifi_client_stable_seconds=config.wifi_client_stable_seconds,
@@ -265,6 +268,13 @@ def _safe_next(default: str = "/") -> str:
 
 
 @app.before_request
+def record_hotspot_activity():
+    if _request_from_hotspot_network():
+        recovery_runtime["last_hotspot_request_at"] = time.monotonic()
+    return None
+
+
+@app.before_request
 def require_portal_login():
     if request.endpoint in {"login", "login_submit", "static"}:
         return None
@@ -372,8 +382,26 @@ def _render_index(
 
 
 def _apply_configuration(payload: dict[str, str]) -> None:
-    with network_operation_lock:
-        result = network_manager.configure_wifi(payload)
+    try:
+        with network_operation_lock:
+            result = network_manager.configure_wifi(payload)
+    except Exception as error:  # noqa: BLE001 - the state must never stay "running"
+        app.logger.exception("Configurazione Wi-Fi interrotta da un errore imprevisto")
+        detail = getattr(error, "stderr", "") or getattr(error, "stdout", "") or str(error)
+        provisioning_state["state"] = "error"
+        provisioning_state["message"] = (
+            "Configurazione non completata: " + (detail or "errore imprevisto.")
+        )
+        provisioning_state["connection_name"] = None
+        provisioning_state["connectivity"] = None
+        recovery_runtime["provisioning_started_at"] = None
+        _pause_hotspot_recovery(
+            config.hotspot_cooldown_seconds,
+            "post-provisioning-error",
+        )
+        return
+
+    recovery_runtime["provisioning_started_at"] = None
     provisioning_state["state"] = "success" if result.success else "error"
     provisioning_state["message"] = result.message
     provisioning_state["connection_name"] = result.connection_name
@@ -440,8 +468,33 @@ def _update_recovery_runtime(status: dict[str, object], now: float) -> None:
         recovery_runtime["hotspot_active_since"] = None
 
 
+def _provisioning_in_progress(now: float) -> bool:
+    if provisioning_state["state"] != "running":
+        return False
+    started_at = recovery_runtime["provisioning_started_at"]
+    if not isinstance(started_at, (int, float)):
+        return True
+    if now - float(started_at) <= config.provisioning_max_seconds:
+        return True
+    # Safety net: a provisioning attempt can never block recovery forever.
+    provisioning_state["state"] = "error"
+    provisioning_state["message"] = (
+        "Configurazione non conclusa entro il tempo massimo: "
+        "la gestione automatica dell'hotspot e' stata ripristinata."
+    )
+    recovery_runtime["provisioning_started_at"] = None
+    return False
+
+
+def _hotspot_in_use(now: float) -> bool:
+    last_request = recovery_runtime["last_hotspot_request_at"]
+    if not isinstance(last_request, (int, float)):
+        return False
+    return now - float(last_request) < config.hotspot_activity_hold_seconds
+
+
 def _protected_recovery_reason(now: float) -> str | None:
-    if provisioning_state["state"] == "running":
+    if _provisioning_in_progress(now):
         return "provisioning"
     if _scan_state_snapshot().get("state") == "running":
         return "wifi-scan"
@@ -493,6 +546,7 @@ def _recovery_observation(
             int(float(recovery_runtime["manual_hotspot_until"]) - now),
         ),
         protected_reason=_protected_recovery_reason(now),
+        hotspot_in_use=_hotspot_in_use(now),
     )
 
 
@@ -648,60 +702,83 @@ def _retry_single_radio_client(status: dict[str, object], now: float) -> None:
     )
 
 
+def _run_recovery_cycle() -> None:
+    now = time.monotonic()
+
+    try:
+        status = network_manager.current_status()
+    except NetworkManagerError as error:
+        detail = error.stderr or error.stdout or str(error)
+        _set_recovery_state(
+            state="warning",
+            reason="status-error",
+            message="Errore nel controllo dello stato rete; nuovo tentativo al prossimo ciclo.",
+            last_error=detail,
+        )
+        return
+
+    _update_recovery_runtime(status, now)
+    observation = _recovery_observation(status, now)
+    decision = decide_hotspot_recovery(observation, recovery_timings)
+    _publish_recovery_decision(decision, observation)
+
+    try:
+        if decision.action == "start-hotspot":
+            _start_hotspot_automatically(now)
+        elif decision.action == "stop-hotspot":
+            _stop_hotspot_for_stable_access(status, decision.reason)
+        elif decision.action == "retry-client":
+            _retry_single_radio_client(status, now)
+    except NetworkManagerError as error:
+        detail = error.stderr or error.stdout or str(error)
+        if decision.action == "retry-client":
+            try:
+                network_manager.ensure_hotspot()
+                recovery_runtime["hotspot_active_since"] = time.monotonic()
+            except NetworkManagerError:
+                pass
+        _set_recovery_state(
+            state="warning",
+            reason=f"{decision.action}-failed",
+            message="Operazione automatica hotspot non riuscita; nuovo tentativo al prossimo ciclo.",
+            last_error=detail,
+            seconds_without_network=observation.no_access_for,
+            next_action=decision.action,
+            seconds_until_action=config.recovery_check_interval_seconds,
+        )
+
+
 def _run_recovery_monitor() -> None:
     while True:
-        now = time.monotonic()
-
         try:
-            status = network_manager.current_status()
-        except NetworkManagerError as error:
-            detail = error.stderr or error.stdout or str(error)
+            _run_recovery_cycle()
+        except Exception as error:  # noqa: BLE001 - the monitor must never die
+            app.logger.exception("Errore imprevisto nel monitor di recovery")
             _set_recovery_state(
                 state="warning",
-                reason="status-error",
-                message="Errore nel controllo dello stato rete; nuovo tentativo al prossimo ciclo.",
-                last_error=detail,
+                reason="monitor-error",
+                message="Errore imprevisto nel monitor rete; nuovo tentativo al prossimo ciclo.",
+                last_error=str(error),
             )
-            time.sleep(config.recovery_check_interval_seconds)
-            continue
-
-        _update_recovery_runtime(status, now)
-        observation = _recovery_observation(status, now)
-        decision = decide_hotspot_recovery(observation, recovery_timings)
-        _publish_recovery_decision(decision, observation)
-
-        try:
-            if decision.action == "start-hotspot":
-                _start_hotspot_automatically(now)
-            elif decision.action == "stop-hotspot":
-                _stop_hotspot_for_stable_access(status, decision.reason)
-            elif decision.action == "retry-client":
-                _retry_single_radio_client(status, now)
-        except NetworkManagerError as error:
-            detail = error.stderr or error.stdout or str(error)
-            if decision.action == "retry-client":
-                try:
-                    network_manager.ensure_hotspot()
-                    recovery_runtime["hotspot_active_since"] = time.monotonic()
-                except NetworkManagerError:
-                    pass
-            _set_recovery_state(
-                state="warning",
-                reason=f"{decision.action}-failed",
-                message="Operazione automatica hotspot non riuscita; nuovo tentativo al prossimo ciclo.",
-                last_error=detail,
-                seconds_without_network=observation.no_access_for,
-                next_action=decision.action,
-                seconds_until_action=config.recovery_check_interval_seconds,
-            )
-
+        # The watchdog is fed only after a complete cycle: if the monitor
+        # hangs, systemd restarts the service.
+        systemd_notify.ping_watchdog()
         time.sleep(config.recovery_check_interval_seconds)
+
+
+def _run_watchdog_heartbeat() -> None:
+    while True:
+        systemd_notify.ping_watchdog()
+        time.sleep(15)
 
 
 def _start_background_threads() -> None:
     if config.auto_recovery_enabled:
         monitor = Thread(target=_run_recovery_monitor, daemon=True, name="hotspot-recovery")
         monitor.start()
+    elif systemd_notify.watchdog_enabled():
+        heartbeat = Thread(target=_run_watchdog_heartbeat, daemon=True, name="watchdog-heartbeat")
+        heartbeat.start()
 
     if config.network_status_tcp_enabled:
         status_server = NetworkStatusTcpServer(
@@ -983,10 +1060,20 @@ def configure():
         payload["hidden"] = request.form["hidden"]
     payload["password"] = payload.get("psk_password") or payload.get("enterprise_password") or ""
 
+    if _provisioning_in_progress(time.monotonic()):
+        return _render_index(
+            error_message=(
+                "Una configurazione Wi-Fi e' gia' in corso: attendi l'esito "
+                "prima di inviarne un'altra."
+            ),
+            status_code=409,
+        )
+
     validation_error = network_manager.validate_configuration(payload)
     if validation_error:
         return _render_index(error_message=validation_error, status_code=400)
 
+    recovery_runtime["provisioning_started_at"] = time.monotonic()
     provisioning_state["state"] = "running"
     target_interface = payload.get("wifi_interface", "")
     if target_interface == config.hotspot_interface:
@@ -1133,4 +1220,5 @@ def delete_network_connection():
 if __name__ == "__main__":
     _bootstrap_network_manager()
     _start_background_threads()
+    systemd_notify.ready()
     app.run(host=config.host, port=config.port, debug=config.debug)

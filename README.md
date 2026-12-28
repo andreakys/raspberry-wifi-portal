@@ -84,6 +84,24 @@ curl -fsSL https://raw.githubusercontent.com/andreakys/raspberry-wifi-portal/mai
 - installazione da archivio o da repository GitHub
 - profili pronti per reti stabili o instabili
 - server TCP locale di sola lettura con riepilogo rete ogni 30 secondi
+- esito delle configurazioni in tempo reale, con ripristino automatico se non funzionano
+- file di diagnostica scaricabile, senza password
+
+## Novita' della versione 1.21.0
+
+La versione 1.21.0 migliora sicurezza, affidabilita' e chiarezza dei messaggi:
+
+- le password Wi-Fi e dell'hotspot non passano piu' dalla riga di comando di `nmcli`: vengono scritte in un file leggibile solo da `root`
+- dopo 5 password sbagliate il login si blocca per 60 secondi; la sessione dura al massimo 12 ore
+- i comandi del portale non possono essere inviati da altri siti web aperti nello stesso browser
+- la pagina di configurazione mostra da sola l'esito, con una spiegazione in italiano; l'esito resta visibile anche nella pagina principale
+- se una nuova rete Wi-Fi non funziona, il dispositivo torna al collegamento che stava usando
+- se un nuovo indirizzo IP non funziona, viene ripristinata la configurazione precedente; indirizzo, prefisso e gateway incoerenti vengono rifiutati prima di essere applicati
+- la gestione automatica non annulla piu' un'operazione appena fatta a mano
+- `Mantieni 10 min` non scollega piu' chi sta usando `Pi-Setup`
+- la pagina principale si apre senza avviare una scansione Wi-Fi e con molti meno comandi di sistema
+- il file `Diagnostica` raccoglie stato della rete e log, senza password, per l'assistenza
+- se un aggiornamento non riesce, l'installer ripristina la versione precedente
 
 ## Obiettivo
 
@@ -110,14 +128,22 @@ raspberry-wifi-portal/
 |       |-- balanced.env
 |       |-- stable.env
 |       `-- unstable.env
+|-- .github/
+|   `-- workflows/
+|       `-- test.yml
 |-- requirements.txt
 |-- services/
 |   |-- __init__.py
+|   |-- diagnostics.py
 |   |-- hotspot_recovery.py
 |   |-- network_manager.py
 |   |-- network_status_tcp.py
+|   |-- nm_keyfile.py
+|   |-- nmcli_output.py
 |   |-- scan_policy.py
-|   `-- user_documents.py
+|   |-- systemd_notify.py
+|   |-- user_documents.py
+|   `-- web_security.py
 |-- static/
 |   |-- styles.css
 |   `-- visualtronics-logo.png
@@ -155,6 +181,18 @@ raspberry-wifi-portal/
   - lettura dello stato IPv4 delle interfacce
   - configurazione IPv4 DHCP/statico tramite `NetworkManager`
   - verifica stato e connettivita'
+
+- `services/nm_keyfile.py`
+  Scrive i profili di rete in `/etc/NetworkManager/system-connections`, leggibili solo da `root`, cosi' le password non compaiono tra i processi.
+
+- `services/nmcli_output.py`
+  Interpreta il testo prodotto da `nmcli`, separato dai comandi per poterlo provare da solo.
+
+- `services/web_security.py`
+  Limite ai tentativi di login e controlli sulle richieste.
+
+- `services/diagnostics.py`
+  Prepara il file di diagnostica per l'assistenza.
 
 - `services/network_status_tcp.py`
   Compone il riepilogo testuale e gestisce il server TCP locale sulla porta `6001`.
@@ -303,6 +341,7 @@ Il backend crea una nuova connessione `NetworkManager`, restituisce subito una p
 | `COMPANY_EMAIL` | `info@visualtronics.com` | Email aziendale cliccabile |
 | `PORTAL_PASSWORD` | generata dall'installer | Password di accesso al portale web |
 | `PORTAL_SESSION_SECRET` | generata dall'installer | Chiave server per firmare la sessione di login |
+| `PORTAL_SESSION_HOURS` | `12` | Durata massima di un accesso al portale, in ore |
 | `WIFI_INTERFACE` | `wlan0` | Interfaccia Wi-Fi storica, usata come default per hotspot e client |
 | `HOTSPOT_INTERFACE` | valore di `WIFI_INTERFACE` | Interfaccia Wi-Fi dedicata all'hotspot temporaneo |
 | `CLIENT_WIFI_INTERFACE` | valore di `WIFI_INTERFACE` | Fallback per la radio client; con `wlan0` e `wlan1` presenti viene usata sempre `wlan1` |
@@ -508,6 +547,7 @@ La sottosezione `Connessioni salvate dal portale` permette di eliminare profili 
 
 - `Flask`
 - `ReportLab`
+- `waitress`, il server web che risponde alle richieste
 
 ## Installer diretto
 
@@ -590,7 +630,7 @@ grep -E 'PORTAL_TITLE|APP_VERSION' /etc/raspberry-wifi-portal/portal.env
 sudo systemctl restart raspberry-wifi-portal.service
 ```
 
-Il portale aggiornato mostra un badge `Versione 1.20.0`, il logo e i contatti Visualtronics, lo stato `Gestione automatica hotspot`, i comandi `Attiva 10 min` e `Spegni`, temperatura, MAC address e i pulsanti `Scarica PDF`. Con due radio, wlan1 e' selezionata automaticamente e wlan0 appare riservata all'hotspot. Se non trovi queste funzioni, il servizio sta ancora usando una copia precedente o non e' stato reinstallato/riavviato.
+Il portale aggiornato mostra un badge `Versione 1.21.0`, il logo e i contatti Visualtronics, lo stato `Gestione automatica hotspot`, i comandi `Attiva 10 min` e `Spegni`, temperatura, MAC address e i pulsanti `Scarica PDF`. Con due radio, wlan1 e' selezionata automaticamente e wlan0 appare riservata all'hotspot. Se non trovi queste funzioni, il servizio sta ancora usando una copia precedente o non e' stato reinstallato/riavviato.
 
 ## Aggiornamento da archivio
 

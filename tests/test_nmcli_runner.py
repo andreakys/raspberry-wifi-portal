@@ -31,6 +31,8 @@ class NmcliRunnerTests(unittest.TestCase):
                 service._run_nmcli("connection", "up", "setup-Ufficio", timeout=45)
 
         self.assertIn("45 secondi", str(raised.exception))
+        # A traceback in the log must not show the command, with its passwords.
+        self.assertTrue(raised.exception.__suppress_context__)
 
     def test_timeout_is_raised_even_when_check_is_false(self) -> None:
         service = make_service()

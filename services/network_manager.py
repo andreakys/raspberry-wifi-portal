@@ -1,13 +1,28 @@
 from __future__ import annotations
 
+import hashlib
 import ipaddress
+import logging
+import os
 import re
+import shutil
 import subprocess
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from config import PortalConfig
+from services import nm_keyfile
+from services.nmcli_output import (
+    normalize_connection_type,
+    parse_device_state,
+    parse_devices,
+    parse_properties,
+    split_terse,
+)
+
+logger = logging.getLogger(__name__)
 
 
 class NetworkManagerError(RuntimeError):
@@ -17,6 +32,11 @@ class NetworkManagerError(RuntimeError):
         super().__init__(message)
         self.stderr = stderr
         self.stdout = stdout
+
+    @property
+    def detail(self) -> str:
+        """The most useful text to show to the user."""
+        return self.stderr or self.stdout or str(self)
 
 
 @dataclass
@@ -28,12 +48,9 @@ class ConfigureResult:
     interface: str | None = None
 
 
-CONNECTED_CONNECTIVITY_STATES = {"connected", "connected (site only)", "full", "limited", "portal"}
-CONNECTING_DEVICE_STATES = {"prepare", "config", "ip-config", "ip-check", "secondaries", "connecting"}
-CONNECTED_DEVICE_STATES = {"connected", "activated"}
-DISCONNECTED_DEVICE_STATES = {"disconnected", "unavailable", "failed", "deactivating"}
-WIFI_CONNECTION_TYPES = {"wifi", "802-11-wireless", "wireless"}
-ETHERNET_CONNECTION_TYPES = {"ethernet", "802-3-ethernet", "wired"}
+# "connected (site only)" is common for a few seconds after every activation.
+CONNECTED_CONNECTIVITY_STATES = {"connected", "connected (site only)"}
+ACTIVE_DEVICE_STATES = {"connected", "connecting"}
 MANAGED_CONNECTION_PREFIX = "setup-"
 TEMPORARY_CONNECTION_SUFFIX = "-prova"
 DEFAULT_NMCLI_TIMEOUT_SECONDS = 20
@@ -44,6 +61,17 @@ SECRET_SETTING_NAMES = {
     "802-1x.private-key-password",
 }
 REDACTED_VALUE = "***"
+DEVICE_FIELDS = (
+    "GENERAL.DEVICE,GENERAL.TYPE,GENERAL.HWADDR,GENERAL.STATE,GENERAL.CONNECTION,"
+    "IP4.ADDRESS,IP4.GATEWAY,IP4.DNS"
+)
+IPV4_SETTINGS = (
+    "ipv4.method",
+    "ipv4.addresses",
+    "ipv4.gateway",
+    "ipv4.dns",
+    "connection.autoconnect",
+)
 
 
 def _secret_values(args: tuple[str, ...]) -> list[str]:
@@ -61,6 +89,31 @@ def _redact(text: str, secrets: list[str]) -> str:
     return text
 
 
+def _nmcli_environment() -> dict[str, str]:
+    """English output and UTF-8 SSIDs, whatever the language of the device."""
+    environment = {key: value for key, value in os.environ.items() if key != "LANGUAGE"}
+    environment["LC_ALL"] = "C.UTF-8"
+    return environment
+
+
+def _activation_error_message(detail: str) -> str:
+    """Explain the most common activation failures in plain Italian."""
+    text = detail.lower()
+    if "secrets were required" in text or "no secrets" in text:
+        explanation = "La rete ha rifiutato le credenziali: controlla la password."
+    elif "network could not be found" in text or "ssid not found" in text:
+        explanation = "Rete non trovata: controlla il nome (SSID) e la distanza dall'access point."
+    elif "ip configuration could not be reserved" in text or "ip-config-unavailable" in text:
+        explanation = "Collegamento Wi-Fi riuscito, ma la rete non ha assegnato un indirizzo IP (DHCP)."
+    elif "802.1x supplicant" in text:
+        explanation = "Autenticazione Wi-Fi non riuscita: controlla password, identita' e metodo di sicurezza."
+    elif "nessuna risposta" in text:
+        explanation = "La rete non ha completato il collegamento entro il tempo massimo."
+    else:
+        return detail
+    return f"{explanation} Dettaglio: {detail}"
+
+
 def _command_summary(args: tuple[str, ...]) -> str:
     """Describe an nmcli call without its values, which may contain secrets."""
     words = [arg for arg in args if not arg.startswith("-")][:2]
@@ -70,6 +123,8 @@ def _command_summary(args: tuple[str, ...]) -> str:
 class NetworkManagerService:
     def __init__(self, config: PortalConfig) -> None:
         self.config = config
+        self.keyfile_directory = nm_keyfile.SYSTEM_CONNECTIONS_DIR
+        self._hotspot_profile_installed = False
 
     def _default_nmcli_timeout(self) -> int:
         return int(
@@ -96,13 +151,15 @@ class NetworkManagerService:
                 ["nmcli", *args],
                 check=False,
                 capture_output=True,
-                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=_nmcli_environment(),
                 timeout=effective_timeout,
             )
         except subprocess.TimeoutExpired as error:
             raise NetworkManagerError(
                 f"{summary}: nessuna risposta da NetworkManager entro {effective_timeout} secondi.",
-            ) from error
+            ) from None  # The original exception carries the whole command line.
         except OSError as error:
             raise NetworkManagerError(f"{summary}: impossibile eseguire nmcli ({error}).") from error
 
@@ -172,21 +229,11 @@ class NetworkManagerService:
         }
 
     def hotspot_active(self) -> bool:
-        result = self._run_nmcli("-t", "-f", "NAME,TYPE", "connection", "show", "--active")
-        for line in result.stdout.splitlines():
-            if not line.strip():
-                continue
-            name, _, connection_type = line.partition(":")
-            if name == self.config.hotspot_connection_name and self._is_wifi_connection_type(connection_type):
-                return True
-        return self.active_connection_name_for_device(self.config.hotspot_interface) == self.config.hotspot_connection_name
-
-    def _is_wifi_connection_type(self, connection_type: str) -> bool:
-        return connection_type.strip().lower() in WIFI_CONNECTION_TYPES
-
-    def _is_network_connection_type(self, connection_type: str) -> bool:
-        normalized_type = connection_type.strip().lower()
-        return normalized_type in WIFI_CONNECTION_TYPES or normalized_type in ETHERNET_CONNECTION_TYPES
+        result = self._run_nmcli("-t", "-f", "NAME", "connection", "show", "--active")
+        return any(
+            split_terse(line)[0] == self.config.hotspot_connection_name
+            for line in result.stdout.splitlines()
+        )
 
     def preferred_client_wifi_interface(
         self, available_names: set[str] | None = None
@@ -205,7 +252,7 @@ class NetworkManagerService:
         if "wlan0" in names:
             return "wlan0"
         if names:
-            return sorted(names)[0]
+            return min(names)
         return self.config.client_wifi_interface
 
     @staticmethod
@@ -216,75 +263,30 @@ class NetworkManagerService:
             return interface == "wlan1"
         return interface in available_names
 
-    def active_connection_name(self) -> str | None:
-        return self.active_connection_name_for_device(
-            self.preferred_client_wifi_interface()
-        )
-
     def active_connection_name_for_device(self, interface: str) -> str | None:
         result = self._run_nmcli("-t", "-f", "DEVICE,STATE,CONNECTION", "device", "status")
         for line in result.stdout.splitlines():
-            parts = line.split(":", 2)
+            parts = split_terse(line)
             if len(parts) != 3:
                 continue
             device, state, connection = parts
-            if device == interface and state in {"connected", "connecting"}:
+            if device == interface and parse_device_state(state) in ACTIVE_DEVICE_STATES:
                 return connection or None
         return None
 
-    def device_state(self, interface: str | None = None) -> str:
-        target_interface = (
-            interface
-            or self.active_client_interface_name()
-            or self.preferred_client_wifi_interface()
-        )
-        result = self._run_nmcli("-t", "-f", "DEVICE,STATE", "device", "status")
-        for line in result.stdout.splitlines():
-            parts = line.split(":", 1)
-            if len(parts) != 2:
-                continue
-            device, state = parts
-            if device == target_interface:
-                return state.strip().lower() or "unknown"
-        return "unknown"
-
-    def active_client_connection_name(self) -> str | None:
-        client_status = self.active_client_status()
-        return client_status.get("connection")
-
-    def active_client_interface_name(self) -> str | None:
-        client_status = self.active_client_status()
-        return client_status.get("interface")
-
-    def active_client_status(self) -> dict[str, str | None]:
-        result = self._run_nmcli("-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "device", "status")
-        wifi_names: set[str] = set()
-        candidates: list[dict[str, str | None]] = []
-        fallback: dict[str, str | None] = {"interface": None, "connection": None, "state": None}
-        for line in result.stdout.splitlines():
-            parts = line.split(":", 3)
-            if len(parts) != 4:
-                continue
-            device, device_type, state, connection = parts
-            if device_type != "wifi":
-                continue
-            wifi_names.add(device)
-            if state not in {"connected", "connecting"}:
-                continue
-            if not connection or connection == "--" or connection == self.config.hotspot_connection_name:
-                continue
-            candidates.append(
-                {"interface": device, "connection": connection, "state": state}
-            )
-
-        preferred_interface = self.preferred_client_wifi_interface(wifi_names)
-        for status in candidates:
-            if status["interface"] != preferred_interface:
-                continue
-            if status["state"] == "connected":
-                return status
-            fallback = status
-        return fallback
+    def _active_client(
+        self, wifi_interfaces: list[dict[str, Any]], client_interface: str
+    ) -> dict[str, Any] | None:
+        """Return the client radio when it is using, or joining, a network."""
+        for item in wifi_interfaces:
+            if (
+                item["name"] == client_interface
+                and item["state"] in ACTIVE_DEVICE_STATES
+                and item["connection"]
+                and item["connection"] != self.config.hotspot_connection_name
+            ):
+                return item
+        return None
 
     def current_status(self) -> dict[str, Any]:
         interfaces = self.list_ip_interfaces()
@@ -299,17 +301,15 @@ class NetworkManagerService:
             interface["client_selectable"] = self.client_wifi_interface_is_selectable(
                 interface["name"], wifi_interface_names
             )
-        active_client_status = self.active_client_status()
-        active_client_interface = active_client_status.get("interface")
         client_interface_status = next(
-            (
-                item
-                for item in wifi_interfaces
-                if item["name"] == client_wifi_interface
-            ),
+            (item for item in wifi_interfaces if item["name"] == client_wifi_interface),
             {},
         )
-        managed_connections = self.list_managed_connections()
+        active_client = self._active_client(wifi_interfaces, client_wifi_interface) or {}
+        active_client_interface = active_client.get("name")
+        client_state = client_interface_status.get("state", "unknown")
+        connections = self._list_connections()
+        managed_connections = self._managed_connections(connections)
         return {
             "wifi_interface": self.config.wifi_interface,
             "hotspot_interface": self.config.hotspot_interface,
@@ -317,9 +317,7 @@ class NetworkManagerService:
             "client_wifi_interface_label": self.interface_display_name(
                 client_wifi_interface
             ),
-            "client_wifi_interface_state": client_interface_status.get(
-                "state", "unknown"
-            ),
+            "client_wifi_interface_state": client_state,
             "dual_wifi_client_policy": dual_wifi_policy,
             "wifi_interfaces": wifi_interfaces,
             "wifi_interface_names": [item["name"] for item in wifi_interfaces],
@@ -330,25 +328,27 @@ class NetworkManagerService:
             ),
             "board_temperature": self.board_temperature(),
             "connectivity": self.connectivity(),
-            "device_state": (
-                active_client_status.get("state")
-                or self.device_state(client_wifi_interface)
+            "device_state": client_state,
+            "active_connection": (
+                client_interface_status.get("connection")
+                if client_state in ACTIVE_DEVICE_STATES
+                else None
             ),
-            "active_connection": self.active_connection_name_for_device(
-                client_wifi_interface
-            ),
-            "active_client_connection": active_client_status.get("connection"),
+            "active_client_connection": active_client.get("connection"),
             "active_client_interface": active_client_interface,
             "active_client_interface_label": (
                 self.interface_display_name(active_client_interface) if active_client_interface else None
             ),
             "hotspot_interface_label": self.interface_display_name(self.config.hotspot_interface),
-            "wifi_client_configured": self.wifi_client_configured(),
-            "managed_wifi_client_configured": any(
-                self._is_wifi_connection_type(str(item.get("type", "")))
-                for item in managed_connections
+            "wifi_client_configured": any(
+                item["type"] == "wifi"
+                and item["name"] != self.config.hotspot_connection_name
+                for item in connections
             ),
-            "hotspot_active": self.hotspot_active(),
+            "managed_wifi_client_configured": any(
+                item["type"] == "wifi" for item in managed_connections
+            ),
+            "hotspot_active": self._hotspot_active_in(interfaces),
             "hotspot_ssid": self.config.hotspot_ssid,
             "portal_address": self.config.hotspot_address.split("/", 1)[0],
             "lan_connected": self._lan_connected(interfaces),
@@ -357,15 +357,12 @@ class NetworkManagerService:
             "managed_connections": managed_connections,
         }
 
-    def wifi_client_configured(self) -> bool:
-        result = self._run_nmcli("-t", "-f", "NAME,TYPE", "connection", "show", check=False)
-        for line in result.stdout.splitlines():
-            if not line.strip():
-                continue
-            name, _, connection_type = line.partition(":")
-            if self._is_wifi_connection_type(connection_type) and name != self.config.hotspot_connection_name:
-                return True
-        return False
+    def _hotspot_active_in(self, interfaces: list[dict[str, Any]]) -> bool:
+        return any(
+            item["connection"] == self.config.hotspot_connection_name
+            and item["state"] in ACTIVE_DEVICE_STATES
+            for item in interfaces
+        )
 
     def apply_client_interface_policy(self) -> list[str]:
         wifi_device_names = self._wifi_device_names()
@@ -377,7 +374,7 @@ class NetworkManagerService:
         )
         migrated_connections: list[str] = []
         for connection in self.list_managed_connections():
-            if not self._is_wifi_connection_type(str(connection.get("type", ""))):
+            if connection.get("type") != "wifi":
                 continue
 
             connection_name = str(connection["name"])
@@ -417,7 +414,7 @@ class NetworkManagerService:
         candidates = [
             item
             for item in self.list_managed_connections()
-            if self._is_wifi_connection_type(str(item.get("type", "")))
+            if item.get("type") == "wifi"
         ]
         visible_signals: dict[str, int] = {}
         try:
@@ -459,15 +456,17 @@ class NetworkManagerService:
         )
         for connection in candidates:
             connection_name = str(connection["name"])
-            self._run_nmcli(
-                "connection",
-                "modify",
-                connection_name,
-                "connection.interface-name",
-                interface,
-                check=False,
-            )
             try:
+                # Modify only when needed: every change is written to the SD card.
+                if self._connection_interface_name(connection_name) != interface:
+                    self._run_nmcli(
+                        "connection",
+                        "modify",
+                        connection_name,
+                        "connection.interface-name",
+                        interface,
+                        check=False,
+                    )
                 result = self._run_nmcli(
                     "connection",
                     "up",
@@ -497,61 +496,67 @@ class NetworkManagerService:
             return ""
         return result.stdout.strip()
 
-    def list_managed_connections(self) -> list[dict[str, Any]]:
+    def _list_connections(self) -> list[dict[str, Any]]:
         result = self._run_nmcli(
-            "--mode",
-            "multiline",
-            "--fields",
+            "-t",
+            "-f",
             "NAME,UUID,TYPE,DEVICE,AUTOCONNECT",
             "connection",
             "show",
             check=False,
         )
         connections: list[dict[str, Any]] = []
-        current: dict[str, str] = {}
-
-        for raw_line in result.stdout.splitlines():
-            line = raw_line.strip()
-            if not line:
-                if current:
-                    self._append_managed_connection(connections, current)
-                current = {}
+        for line in result.stdout.splitlines():
+            parts = split_terse(line)
+            if len(parts) != 5:
                 continue
+            name, connection_uuid, connection_type, device, autoconnect = parts
+            connections.append(
+                {
+                    "name": name,
+                    "uuid": connection_uuid,
+                    "type": normalize_connection_type(connection_type),
+                    "device": "" if device == "--" else device,
+                    "autoconnect": autoconnect,
+                }
+            )
+        return connections
 
-            key, _, value = line.partition(":")
-            normalized_key = key.strip().lower().replace("-", "_")
-            if normalized_key == "name" and current:
-                self._append_managed_connection(connections, current)
-                current = {}
-            current[normalized_key] = value.strip()
+    def list_managed_connections(self) -> list[dict[str, Any]]:
+        return self._managed_connections(self._list_connections())
 
-        if current:
-            self._append_managed_connection(connections, current)
-
-        return sorted(connections, key=lambda item: (item["type"], item["name"].lower()))
-
-    def _append_managed_connection(self, connections: list[dict[str, Any]], raw_connection: dict[str, str]) -> None:
-        name = raw_connection.get("name", "")
-        connection_type = raw_connection.get("type", "")
-        if not name or not self._is_network_connection_type(connection_type):
-            return
-
-        is_portal_managed = name.startswith(MANAGED_CONNECTION_PREFIX)
-        is_hotspot = name == self.config.hotspot_connection_name
-        if not is_portal_managed or is_hotspot:
-            return
-
-        device = raw_connection.get("device", "")
-        connections.append(
-            {
-                "name": name,
-                "uuid": raw_connection.get("uuid", ""),
-                "type": connection_type,
-                "device": "" if device == "--" else device,
-                "autoconnect": raw_connection.get("autoconnect", ""),
-                "deletable": True,
-            }
+    def _managed_connections(
+        self, connections: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """Keep only the Wi-Fi and LAN profiles created by the portal."""
+        return sorted(
+            (
+                {**item, "deletable": True}
+                for item in connections
+                if item["type"] in {"wifi", "ethernet"}
+                and item["name"].startswith(MANAGED_CONNECTION_PREFIX)
+                and item["name"] != self.config.hotspot_connection_name
+            ),
+            key=lambda item: (item["type"], item["name"].lower()),
         )
+
+    def remove_unfinished_trials(self) -> list[str]:
+        """Delete trial profiles left behind by a power cut during a test.
+
+        A trial never has autoconnect enabled, so a real network whose name
+        ends with the same suffix is not touched.
+        """
+        removed = []
+        for connection in self.list_managed_connections():
+            if (
+                connection["type"] == "wifi"
+                and TEMPORARY_CONNECTION_SUFFIX in connection["name"]
+                and connection["autoconnect"] == "no"
+                and not connection["device"]
+            ):
+                self._delete_connection_quietly(connection["name"])
+                removed.append(connection["name"])
+        return removed
 
     def delete_managed_connection(self, connection_name: str) -> None:
         normalized_name = connection_name.strip()
@@ -602,62 +607,44 @@ class NetworkManagerService:
         return f"{interface} - interfaccia Wi-Fi"
 
     def reboot_system(self) -> None:
+        if not shutil.which("systemctl"):
+            raise NetworkManagerError("Riavvio non riuscito: comando systemctl non trovato.")
         try:
             subprocess.Popen(["systemctl", "reboot"])
         except OSError as error:
             raise NetworkManagerError(f"Riavvio non riuscito: {error}") from error
 
     def list_ip_interfaces(self) -> list[dict[str, Any]]:
-        result = self._run_nmcli("-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "device", "status")
+        """Describe LAN and Wi-Fi interfaces with one nmcli call for all devices."""
+        result = self._run_nmcli("-t", "-f", DEVICE_FIELDS, "device", "show")
         interfaces: list[dict[str, Any]] = []
-        hotspot_is_active = self.hotspot_active()
-
-        for line in result.stdout.splitlines():
-            if not line.strip():
+        for device in parse_devices(result.stdout):
+            name = str(device["name"])
+            is_wifi = device["type"] == "wifi"
+            if not is_wifi and device["type"] != "ethernet":
                 continue
 
-            parts = line.split(":", 3)
-            if len(parts) != 4:
-                continue
-
-            device, device_type, state, connection = parts
-            if device in {"lo", ""} or device_type not in {"ethernet", "wifi"}:
-                continue
-
-            connection_name = connection if connection and connection != "--" else None
-            is_hotspot_interface = (
-                device == self.config.hotspot_interface
+            connection_name = device["connection"]
+            is_hotspot = (
+                name == self.config.hotspot_interface
                 and connection_name == self.config.hotspot_connection_name
-                and hotspot_is_active
             )
-
+            ipv4_method, ssid = (
+                self._connection_details(str(connection_name))
+                if connection_name
+                else (None, None)
+            )
             interfaces.append(
                 {
-                    "name": device,
-                    "display_name": (
-                        self.interface_display_name(device) if device_type == "wifi" else device
-                    ),
-                    "type": device_type,
-                    "state": state,
-                    "connection": connection_name,
-                    "ssid": (
-                        self.config.hotspot_ssid
-                        if is_hotspot_interface
-                        else self._connection_wifi_ssid(connection_name)
-                        if device_type == "wifi" and connection_name
-                        else None
-                    ),
-                    "ipv4_addresses": self._device_values(device, "IP4.ADDRESS"),
-                    "gateway": self._first_device_value(device, "IP4.GATEWAY"),
-                    "dns": self._device_values(device, "IP4.DNS"),
-                    "ipv4_method": self._connection_ipv4_method(connection_name),
-                    "mac_address": self._device_mac_address(device),
-                    "configurable": not is_hotspot_interface,
-                    "protected_reason": "hotspot-attivo" if is_hotspot_interface else None,
+                    **device,
+                    "display_name": self.interface_display_name(name) if is_wifi else name,
+                    "ssid": self.config.hotspot_ssid if is_hotspot else ssid if is_wifi else None,
+                    "ipv4_method": ipv4_method,
+                    "configurable": not is_hotspot,
+                    "protected_reason": "hotspot-attivo" if is_hotspot else None,
                 }
             )
-
-        return interfaces
+        return sorted(interfaces, key=lambda item: str(item["name"]))
 
     def _lan_connected(self, interfaces: list[dict[str, Any]]) -> bool:
         return any(
@@ -692,44 +679,71 @@ class NetworkManagerService:
         if validation_error:
             raise NetworkManagerError(validation_error)
 
-        connection_name = self._connection_for_interface(interface)
-
+        connection_name, created = self._connection_for_interface(interface)
+        previous = None if created else self._ipv4_settings(connection_name)
         if mode == "dhcp":
-            self._run_nmcli(
-                "connection",
-                "modify",
-                connection_name,
-                "ipv4.method",
-                "auto",
-                "ipv4.addresses",
-                "",
-                "ipv4.gateway",
-                "",
-                "ipv4.dns",
-                "",
-                "connection.autoconnect",
-                "yes",
-            )
+            settings = {
+                "ipv4.method": "auto",
+                "ipv4.addresses": "",
+                "ipv4.gateway": "",
+                "ipv4.dns": "",
+            }
         else:
-            args = [
-                "connection",
-                "modify",
-                connection_name,
-                "ipv4.method",
-                "manual",
-                "ipv4.addresses",
-                address,
-                "ipv4.gateway",
-                gateway,
-                "ipv4.dns",
-                self._normalize_dns(dns),
-                "connection.autoconnect",
-                "yes",
-            ]
-            self._run_nmcli(*args)
+            settings = {
+                "ipv4.method": "manual",
+                "ipv4.addresses": address,
+                "ipv4.gateway": gateway,
+                "ipv4.dns": self._normalize_dns(dns),
+            }
+        settings["connection.autoconnect"] = "yes"
 
-        self._run_nmcli("connection", "up", connection_name, "ifname", interface, timeout=self.config.connection_wait_seconds)
+        try:
+            self._apply_connection_settings(connection_name, interface, settings)
+        except NetworkManagerError as error:
+            if previous is None:
+                self._delete_connection_quietly(connection_name)
+                outcome = "Nessuna modifica e' stata salvata."
+            else:
+                try:
+                    self._apply_connection_settings(connection_name, interface, previous)
+                    outcome = "E' stata ripristinata la configurazione precedente."
+                except NetworkManagerError:
+                    logger.exception("Ripristino IPv4 di %s non riuscito", connection_name)
+                    outcome = (
+                        "I valori precedenti sono stati ripristinati, ma il collegamento "
+                        "non e' ancora attivo: controlla il cavo o la rete."
+                    )
+            raise NetworkManagerError(
+                f"Configurazione IP non riuscita. {outcome} {_activation_error_message(error.detail)}"
+            ) from error
         return connection_name
+
+    def _ipv4_settings(self, connection_name: str) -> dict[str, str]:
+        result = self._run_nmcli(
+            "-t", "--escape", "no", "-f", ",".join(IPV4_SETTINGS),
+            "connection", "show", connection_name,
+        )
+        settings = dict.fromkeys(IPV4_SETTINGS, "")
+        for key, value in parse_properties(result.stdout):
+            if key in settings and value.strip() != "--":
+                settings[key] = value.strip()
+        if not settings["ipv4.method"]:
+            raise NetworkManagerError("Impossibile leggere la configurazione IP attuale: nessuna modifica applicata.")
+        return settings
+
+    def _apply_connection_settings(
+        self, connection_name: str, interface: str, settings: dict[str, str]
+    ) -> None:
+        arguments = [item for pair in settings.items() for item in pair]
+        self._run_nmcli("connection", "modify", connection_name, *arguments)
+        self._run_nmcli(
+            "connection",
+            "up",
+            connection_name,
+            "ifname",
+            interface,
+            timeout=self.config.connection_wait_seconds,
+        )
 
     def validate_interface_ipv4_configuration(self, payload: dict[str, str]) -> str | None:
         interface = payload.get("interface", "").strip()
@@ -755,6 +769,9 @@ class NetworkManagerService:
         if not address:
             return "Per l'indirizzo statico serve un IPv4 con prefisso, ad esempio 192.168.1.50/24."
 
+        if "/" not in address:
+            return "Manca il prefisso di rete: scrivi ad esempio 192.168.1.50/24 (equivale a 255.255.255.0)."
+
         try:
             parsed_address = ipaddress.ip_interface(address)
         except ValueError:
@@ -763,6 +780,14 @@ class NetworkManagerService:
         if parsed_address.version != 4:
             return "Sono supportati solo indirizzi IPv4."
 
+        network = parsed_address.network
+        if not 1 <= network.prefixlen <= 30:
+            return "Il prefisso di rete deve essere compreso tra /1 e /30, di solito /24."
+        if parsed_address.ip in {network.network_address, network.broadcast_address}:
+            return f"{parsed_address.ip} e' riservato alla rete {network}: scegli un altro indirizzo."
+        if parsed_address.is_loopback or parsed_address.is_multicast or parsed_address.is_unspecified:
+            return "Questo indirizzo IPv4 non puo' essere assegnato a un'interfaccia."
+
         if gateway:
             try:
                 parsed_gateway = ipaddress.ip_address(gateway)
@@ -770,6 +795,10 @@ class NetworkManagerService:
                 return "Gateway IPv4 non valido."
             if parsed_gateway.version != 4:
                 return "Il gateway deve essere IPv4."
+            if parsed_gateway not in network:
+                return f"Il gateway {parsed_gateway} non appartiene alla rete {network}: controlla indirizzo e prefisso."
+            if parsed_gateway == parsed_address.ip:
+                return "Il gateway non puo' coincidere con l'indirizzo del dispositivo."
 
         for dns_server in self._split_dns(dns):
             try:
@@ -781,7 +810,10 @@ class NetworkManagerService:
 
         return None
 
-    def list_networks(self, wifi_interface: str | None = None) -> list[dict[str, str]]:
+    def list_networks(
+        self, wifi_interface: str | None = None, *, rescan: bool = True
+    ) -> list[dict[str, str]]:
+        """List visible networks; without rescan use the last known results."""
         wifi_device_names = self._wifi_device_names()
         target_interface = wifi_interface or self.preferred_client_wifi_interface(
             wifi_device_names
@@ -800,7 +832,7 @@ class NetworkManagerService:
             "ifname",
             target_interface,
             "--rescan",
-            "yes",
+            "yes" if rescan else "no",
         )
 
         networks: list[dict[str, str]] = []
@@ -820,7 +852,9 @@ class NetworkManagerService:
                 if current.get("ssid"):
                     networks.append(current)
                 current = {}
-            current[normalized_key] = value.strip()
+            # nmcli prints "--" for empty values: hidden SSID or open network.
+            cleaned_value = value.strip()
+            current[normalized_key] = "" if cleaned_value == "--" else cleaned_value
 
         if current.get("ssid"):
             networks.append(current)
@@ -838,7 +872,60 @@ class NetworkManagerService:
 
     def ensure_hotspot(self) -> None:
         self.ensure_wifi_enabled()
+        self._ensure_hotspot_profile()
+        self._run_nmcli(
+            "connection",
+            "up",
+            self.config.hotspot_connection_name,
+            "ifname",
+            self.config.hotspot_interface,
+            timeout=self.config.connection_wait_seconds,
+        )
 
+    def _ensure_hotspot_profile(self) -> None:
+        """Install the hotspot profile once per run, then reuse it."""
+        name = self.config.hotspot_connection_name
+        if self._hotspot_profile_installed and self._connection_exists(name):
+            return
+
+        # A fixed UUID makes every reinstall replace the same profile.
+        profile_uuid = str(uuid.uuid5(uuid.NAMESPACE_DNS, f"vt-network-manager.{name}"))
+        content = nm_keyfile.hotspot_keyfile(
+            name=name,
+            uuid=profile_uuid,
+            interface=self.config.hotspot_interface,
+            ssid=self.config.hotspot_ssid,
+            password=self.config.hotspot_password,
+            address=self.config.hotspot_address,
+        )
+        try:
+            self._install_profile(profile_uuid, content)
+            for connection in self._list_connections():
+                if connection["name"] == name and connection["uuid"] != profile_uuid:
+                    self._run_nmcli("connection", "delete", connection["uuid"], check=False)
+        except NetworkManagerError as error:
+            # The hotspot is the last way into the device: never give up on it
+            # because of the file, even if its password transits through nmcli.
+            logger.warning("Profilo hotspot non installato da file, uso nmcli: %s", error.detail)
+            self._configure_hotspot_with_nmcli()
+        self._hotspot_profile_installed = True
+
+    def _install_profile(self, profile_uuid: str, content: str) -> None:
+        try:
+            path = nm_keyfile.write_keyfile(profile_uuid, content, self.keyfile_directory)
+        except OSError as error:
+            raise NetworkManagerError(f"Impossibile salvare il profilo di rete: {error}") from error
+        # 'connection load' exits with 0 even when it refuses the file.
+        result = self._run_nmcli("connection", "load", str(path), check=False)
+        shown = self._run_nmcli(
+            "-g", "connection.uuid", "connection", "show", profile_uuid, check=False
+        )
+        if shown.returncode != 0 or shown.stdout.strip() != profile_uuid:
+            path.unlink(missing_ok=True)
+            detail = (result.stderr or result.stdout or "").strip()
+            raise NetworkManagerError(f"NetworkManager non ha accettato il profilo. {detail}".strip())
+
+    def _configure_hotspot_with_nmcli(self) -> None:
         if not self._connection_exists(self.config.hotspot_connection_name):
             self._run_nmcli(
                 "connection",
@@ -877,15 +964,6 @@ class NetworkManagerService:
             "no",
         )
 
-        self._run_nmcli(
-            "connection",
-            "up",
-            self.config.hotspot_connection_name,
-            "ifname",
-            self.config.hotspot_interface,
-            timeout=self.config.connection_wait_seconds,
-        )
-
     def stop_hotspot(self) -> None:
         if self.hotspot_active():
             self._run_nmcli("connection", "down", self.config.hotspot_connection_name, check=False)
@@ -895,43 +973,45 @@ class NetworkManagerService:
         if validation_error:
             return ConfigureResult(success=False, message=validation_error)
 
+        ssid = payload["ssid"]
         target_interface = self._target_wifi_interface(payload)
-        connection_name = self._connection_name_for(payload["ssid"])
-        # The new settings are tried on a temporary profile first: an existing
-        # profile with the same name is replaced only once the new one works,
-        # so a mistyped password never destroys a working configuration.
-        trial_name = f"{connection_name}{TEMPORARY_CONNECTION_SUFFIX}"
         shared_wifi_interface = self.config.hotspot_interface == target_interface
+        previous_connection: str | None = None
+        connection_name = self._connection_name_for(ssid)
+
+        try:
+            known_ssids = self._managed_wifi_ssids()
+            connection_name = self._unique_name(connection_name, ssid, known_ssids)
+            # The new settings are tried on a temporary profile first: existing
+            # profiles for the same network are replaced only once the new one
+            # works, so a mistyped password never destroys a working setup.
+            trial_name = self._unique_name(
+                f"{connection_name}{TEMPORARY_CONNECTION_SUFFIX}", ssid, known_ssids
+            )
+            previous_connection = self.active_connection_name_for_device(target_interface)
+        except NetworkManagerError as error:
+            return ConfigureResult(
+                success=False,
+                message=error.detail,
+                connection_name=connection_name,
+                interface=target_interface,
+            )
 
         try:
             self._delete_connection_quietly(trial_name)
             if shared_wifi_interface:
                 self.stop_hotspot()
 
-            self._run_nmcli(
-                "connection",
-                "add",
-                "type",
-                "wifi",
-                "ifname",
-                target_interface,
-                "con-name",
-                trial_name,
-                "ssid",
-                payload["ssid"],
+            profile_uuid = str(uuid.uuid4())
+            self._install_profile(
+                profile_uuid,
+                nm_keyfile.client_keyfile(
+                    name=trial_name,
+                    uuid=profile_uuid,
+                    interface=target_interface,
+                    payload=payload,
+                ),
             )
-
-            if payload.get("hidden") == "on":
-                self._run_nmcli("connection", "modify", trial_name, "802-11-wireless.hidden", "yes")
-
-            security_mode = payload["security_mode"]
-            if security_mode == "open":
-                pass
-            elif security_mode == "psk":
-                self._configure_psk(trial_name, payload)
-            elif security_mode == "enterprise":
-                self._configure_enterprise(trial_name, payload)
-
             self._run_nmcli(
                 "connection",
                 "up",
@@ -942,12 +1022,21 @@ class NetworkManagerService:
             )
         except NetworkManagerError as error:
             self._delete_connection_quietly(trial_name)
-            if shared_wifi_interface:
+            message = _activation_error_message(error.detail)
+            if self._restore_previous_connection(
+                previous_connection, trial_name, target_interface
+            ):
+                message += " E' stato ripristinato il collegamento precedente."
+            elif shared_wifi_interface:
                 self._restore_hotspot_quietly()
-            detail = error.stderr or error.stdout or str(error) or "Errore sconosciuto di NetworkManager."
-            return ConfigureResult(success=False, message=detail, connection_name=connection_name, interface=target_interface)
+            return ConfigureResult(
+                success=False,
+                message=message,
+                connection_name=connection_name,
+                interface=target_interface,
+            )
 
-        final_name = self._promote_trial_connection(trial_name, connection_name)
+        final_name = self._promote_trial_connection(trial_name, connection_name, ssid)
         connectivity = self._connectivity_or_unknown()
         if connectivity in CONNECTED_CONNECTIVITY_STATES:
             message = "Connessione Wi-Fi configurata correttamente."
@@ -961,15 +1050,58 @@ class NetworkManagerService:
             interface=target_interface,
         )
 
-    def _promote_trial_connection(self, trial_name: str, connection_name: str) -> str:
-        """Give a working trial profile its final name, replacing the old one."""
+    def _managed_wifi_ssids(self) -> dict[str, str | None]:
+        return {
+            item["name"]: self._connection_wifi_ssid(item["name"])
+            for item in self.list_managed_connections()
+            if item["type"] == "wifi"
+        }
+
+    @staticmethod
+    def _unique_name(name: str, ssid: str, known_ssids: dict[str, str | None]) -> str:
+        """Avoid reusing a profile name that belongs to a different network."""
+        if known_ssids.get(name, ssid) == ssid:
+            return name
+        return f"{name}-{hashlib.sha256(ssid.encode('utf-8')).hexdigest()[:6]}"
+
+    def _restore_previous_connection(
+        self, connection_name: str | None, trial_name: str, interface: str
+    ) -> bool:
+        if not connection_name or connection_name in {
+            trial_name,
+            self.config.hotspot_connection_name,
+        }:
+            return False
         try:
-            if self._connection_exists(connection_name):
-                self._run_nmcli("connection", "delete", connection_name)
-            self._run_nmcli("connection", "modify", trial_name, "connection.id", connection_name)
+            self._run_nmcli(
+                "connection",
+                "up",
+                connection_name,
+                "ifname",
+                interface,
+                timeout=self.config.connection_wait_seconds,
+            )
         except NetworkManagerError:
-            # The connection is up and saved: keep it under the trial name
-            # rather than reporting a failure for a working network.
+            return False
+        return True
+
+    def _promote_trial_connection(
+        self, trial_name: str, connection_name: str, ssid: str
+    ) -> str:
+        """Give a working trial profile its final name, replacing the old ones."""
+        try:
+            # Autoconnect first: whatever happens next, the network survives a reboot.
+            self._run_nmcli(
+                "connection", "modify", trial_name, "connection.autoconnect", "yes"
+            )
+            for name, known_ssid in self._managed_wifi_ssids().items():
+                if name != trial_name and (known_ssid == ssid or name == connection_name):
+                    self._run_nmcli("connection", "delete", name)
+            self._run_nmcli("connection", "modify", trial_name, "connection.id", connection_name)
+        except NetworkManagerError as error:
+            # The connection is up: keep it under the trial name rather than
+            # reporting a failure for a working network.
+            logger.warning("Profilo %s non rinominato: %s", trial_name, error.detail)
             return trial_name
         return connection_name
 
@@ -996,81 +1128,16 @@ class NetworkManagerService:
     def validate_configuration(self, payload: dict[str, str]) -> str | None:
         return self._validate_payload(payload)
 
-    def _configure_psk(self, connection_name: str, payload: dict[str, str]) -> None:
-        self._run_nmcli(
-            "connection",
-            "modify",
-            connection_name,
-            "wifi-sec.key-mgmt",
-            "wpa-psk",
-            "wifi-sec.psk",
-            payload["password"],
-        )
-
-    def _configure_enterprise(self, connection_name: str, payload: dict[str, str]) -> None:
-        eap_method = payload["enterprise_eap"].lower()
-        phase2_auth = payload.get("phase2_auth", "mschapv2").lower()
-
-        self._run_nmcli(
-            "connection",
-            "modify",
-            connection_name,
-            "wifi-sec.key-mgmt",
-            "wpa-eap",
-            "802-1x.eap",
-            eap_method,
-            "802-1x.identity",
-            payload["identity"],
-        )
-
-        anonymous_identity = payload.get("anonymous_identity", "").strip()
-        if anonymous_identity:
-            self._run_nmcli("connection", "modify", connection_name, "802-1x.anonymous-identity", anonymous_identity)
-
-        ca_cert = payload.get("ca_cert", "").strip()
-        if ca_cert:
-            self._run_nmcli("connection", "modify", connection_name, "802-1x.ca-cert", ca_cert)
-
-        domain_suffix = payload.get("domain_suffix_match", "").strip()
-        if domain_suffix:
-            self._run_nmcli("connection", "modify", connection_name, "802-1x.domain-suffix-match", domain_suffix)
-
-        if eap_method in {"peap", "ttls"}:
-            self._run_nmcli(
-                "connection",
-                "modify",
-                connection_name,
-                "802-1x.password",
-                payload["password"],
-                "802-1x.phase2-auth",
-                phase2_auth,
-            )
-        elif eap_method == "tls":
-            self._run_nmcli(
-                "connection",
-                "modify",
-                connection_name,
-                "802-1x.client-cert",
-                payload["client_cert"],
-                "802-1x.private-key",
-                payload["private_key"],
-            )
-
-            private_key_password = payload.get("private_key_password", "").strip()
-            if private_key_password:
-                self._run_nmcli(
-                    "connection",
-                    "modify",
-                    connection_name,
-                    "802-1x.private-key-password",
-                    private_key_password,
-                )
-        else:
-            raise NetworkManagerError(f"Metodo EAP non supportato: {eap_method}")
-
     def _validate_payload(self, payload: dict[str, str]) -> str | None:
-        if not payload.get("ssid", "").strip():
+        ssid = payload.get("ssid", "")
+        if not ssid.strip():
             return "Inserisci l'SSID della rete."
+        if len(ssid.encode("utf-8")) > 32:
+            return "Il nome della rete (SSID) puo' contenere al massimo 32 caratteri; le lettere accentate valgono doppio."
+        if any("\0" in str(value) for value in payload.values()):
+            return "I dati inseriti contengono caratteri non validi."
+        if ssid == self.config.hotspot_ssid:
+            return "Questa e' la rete temporanea del dispositivo stesso: scegli la rete finale."
 
         wifi_device_names = self._wifi_device_names()
         target_interface = self._target_wifi_interface(payload, wifi_device_names)
@@ -1088,8 +1155,12 @@ class NetworkManagerService:
         if security_mode not in {"open", "psk", "enterprise"}:
             return "Modalita' di sicurezza non valida."
 
-        if security_mode == "psk" and len(payload.get("password", "")) < 8:
-            return "La password Wi-Fi deve contenere almeno 8 caratteri."
+        if security_mode == "psk":
+            password = payload.get("password", "")
+            if len(password) < 8:
+                return "La password Wi-Fi deve contenere almeno 8 caratteri."
+            if len(password.encode("utf-8")) > 63 and not re.fullmatch(r"[0-9A-Fa-f]{64}", password):
+                return "La password Wi-Fi puo' contenere al massimo 63 caratteri."
 
         if security_mode != "enterprise":
             return None
@@ -1109,6 +1180,18 @@ class NetworkManagerService:
                 return "Per EAP-TLS serve il percorso del certificato client."
             if not payload.get("private_key", "").strip():
                 return "Per EAP-TLS serve il percorso della chiave privata."
+        elif payload.get("phase2_auth", "mschapv2").lower() not in {"mschapv2", "pap", "gtc"}:
+            return "Seleziona un metodo di autenticazione interna (Phase 2) supportato."
+
+        certificate_fields = {"ca_cert": "certificato CA"}
+        if eap_method == "tls":
+            certificate_fields.update(
+                client_cert="certificato client", private_key="chiave privata"
+            )
+        for field, label in certificate_fields.items():
+            path = payload.get(field, "").strip()
+            if path and not (path.startswith("/") and Path(path).is_file()):
+                return f"File non trovato sul dispositivo ({label}): {path}"
 
         return None
 
@@ -1134,17 +1217,19 @@ class NetworkManagerService:
 
     def _connection_exists(self, connection_name: str) -> bool:
         result = self._run_nmcli("-t", "-f", "NAME", "connection", "show", check=False)
-        names = {line.strip() for line in result.stdout.splitlines() if line.strip()}
-        return connection_name in names
+        return any(
+            split_terse(line)[0] == connection_name for line in result.stdout.splitlines()
+        )
 
-    def _connection_for_interface(self, interface: str) -> str:
+    def _connection_for_interface(self, interface: str) -> tuple[str, bool]:
+        """Return the profile to edit and whether it was created just now."""
         connection_name = self.active_connection_name_for_device(interface)
         if connection_name:
-            return connection_name
+            return connection_name, False
 
         connection_name = f"setup-{interface}-ipv4"
         if self._connection_exists(connection_name):
-            return connection_name
+            return connection_name, False
 
         device_type = self._device_type(interface)
         if device_type != "ethernet":
@@ -1160,14 +1245,23 @@ class NetworkManagerService:
             "con-name",
             connection_name,
         )
-        return connection_name
+        return connection_name, True
 
-    def _connection_ipv4_method(self, connection_name: str | None) -> str | None:
-        if not connection_name:
-            return None
-        result = self._run_nmcli("-t", "-g", "ipv4.method", "connection", "show", connection_name, check=False)
-        value = result.stdout.strip()
-        return value or None
+    def _connection_details(self, connection_name: str) -> tuple[str | None, str | None]:
+        """Return the IPv4 method and the SSID of a profile."""
+        result = self._run_nmcli(
+            "-t",
+            "--escape",
+            "no",
+            "-f",
+            "ipv4.method,802-11-wireless.ssid",
+            "connection",
+            "show",
+            connection_name,
+            check=False,
+        )
+        values = dict(parse_properties(result.stdout))
+        return values.get("ipv4.method") or None, values.get("802-11-wireless.ssid") or None
 
     def _connection_wifi_ssid(self, connection_name: str) -> str | None:
         result = self._run_nmcli(
@@ -1181,8 +1275,8 @@ class NetworkManagerService:
             connection_name,
             check=False,
         )
-        value = result.stdout.strip()
-        return value or None
+        # Only the line ending goes away: an SSID may end with a space.
+        return result.stdout.rstrip("\r\n") or None
 
     def _device_type(self, interface: str) -> str | None:
         result = self._run_nmcli("-t", "-f", "DEVICE,TYPE", "device", "status")
@@ -1194,26 +1288,6 @@ class NetworkManagerService:
             if device == interface:
                 return device_type
         return None
-
-    def _device_values(self, interface: str, field: str) -> list[str]:
-        result = self._run_nmcli("-t", "-g", field, "device", "show", interface, check=False)
-        if result.returncode != 0:
-            return []
-        return [line.strip() for line in result.stdout.splitlines() if line.strip()]
-
-    def _first_device_value(self, interface: str, field: str) -> str | None:
-        values = self._device_values(interface, field)
-        return values[0] if values else None
-
-    def _device_mac_address(self, interface: str) -> str | None:
-        value = self._first_device_value(interface, "GENERAL.HWADDR")
-        if not value:
-            return None
-
-        normalized = value.replace("\\:", ":").strip().upper()
-        if not re.fullmatch(r"(?:[0-9A-F]{2}:){5}[0-9A-F]{2}", normalized):
-            return None
-        return normalized
 
     def _split_dns(self, dns: str) -> list[str]:
         return [item for item in re.split(r"[\s,;]+", dns.strip()) if item]

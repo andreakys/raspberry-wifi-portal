@@ -9,6 +9,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from config import (
+    APP_VERSION,
     DEFAULT_COMPANY_ADDRESS,
     DEFAULT_COMPANY_EMAIL,
     DEFAULT_COMPANY_NAME,
@@ -38,8 +39,8 @@ OUTPUT_PDF = OUTPUT_DIR / "manuale-utente-raspberry-wifi-portal.pdf"
 DOCS_PDF = ROOT / "docs" / "manuale-utente-raspberry-wifi-portal.pdf"
 LOGO_PATH = ROOT / "static" / "visualtronics-logo.png"
 CODE_WRAP_WIDTH = 88
-DOCUMENT_VERSION = "1.19.1"
-DOCUMENT_DATE = "30 luglio 2026"
+DOCUMENT_VERSION = APP_VERSION
+DOCUMENT_DATE = "28 dicembre 2026"
 
 
 def build_styles():
@@ -413,6 +414,7 @@ def build_story():
     in_code_block = False
     code_block_lines: list[str] = []
 
+    in_html_block = False
     for raw_line in SOURCE.read_text(encoding="utf-8").splitlines():
         line = raw_line.rstrip()
 
@@ -426,6 +428,13 @@ def build_story():
 
         if in_code_block:
             code_block_lines.append(line or " ")
+            continue
+
+        # The company header is HTML for GitHub: the PDF cover already has it.
+        if line.startswith("<p "):
+            in_html_block = True
+        if in_html_block:
+            in_html_block = line != "</p>"
             continue
 
         if not line.strip():

@@ -8,7 +8,6 @@ fi
 
 REPO_URL="${1:-}"
 BRANCH="main"
-CLONE_DIR="/tmp/raspberry-wifi-portal-bootstrap"
 
 if [[ -z "${REPO_URL}" ]]; then
   echo "Uso: sudo bash bootstrap_from_github.sh <repo-url> [branch] [opzioni-install]"
@@ -25,7 +24,8 @@ fi
 apt-get update
 apt-get install -y git
 
-rm -rf "${CLONE_DIR}"
+CLONE_DIR="$(mktemp -d /tmp/raspberry-wifi-portal-XXXXXX)"
+trap 'rm -rf "${CLONE_DIR}"' EXIT
 git clone --depth 1 --branch "${BRANCH}" "${REPO_URL}" "${CLONE_DIR}"
 
 cd "${CLONE_DIR}"

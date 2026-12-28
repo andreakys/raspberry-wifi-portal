@@ -156,7 +156,7 @@ class NetworkManagerService:
                 env=_nmcli_environment(),
                 timeout=effective_timeout,
             )
-        except subprocess.TimeoutExpired as error:
+        except subprocess.TimeoutExpired:
             raise NetworkManagerError(
                 f"{summary}: nessuna risposta da NetworkManager entro {effective_timeout} secondi.",
             ) from None  # The original exception carries the whole command line.

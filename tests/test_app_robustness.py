@@ -74,11 +74,12 @@ class ProvisioningStateTests(AppStateTestCase):
         client = portal.app.test_client()
         with client.session_transaction() as session:
             session["authenticated"] = True
+            session["csrf_token"] = "gettone"
 
         with patch.object(
             portal, "_render_index", return_value=("in corso", 409)
         ) as render, patch.object(portal, "Thread") as thread:
-            response = client.post("/configure", data={"ssid": "Ufficio"})
+            response = client.post("/configure", data={"ssid": "Ufficio", "csrf_token": "gettone"})
 
         self.assertEqual(response.status_code, 409)
         self.assertEqual(render.call_args.kwargs["status_code"], 409)
@@ -99,6 +100,58 @@ class RecoveryMonitorTests(AppStateTestCase):
 
         self.assertEqual(portal.recovery_state["reason"], "monitor-error")
         ping.assert_called_once()
+
+
+class OutdatedDecisionTests(AppStateTestCase):
+    """The monitor must not undo what a person did while it was deciding."""
+
+    STATUS = {"hotspot_active": False, "lan_connected": False, "device_state": "disconnected"}
+
+    def setUp(self) -> None:
+        super().setUp()
+        portal.provisioning_state["state"] = "idle"
+        portal.recovery_runtime.update(no_access_since=time.monotonic() - 9999, suspend_until=0.0)
+
+    def run_cycle(self, during_status=lambda: None):
+        def status() -> dict[str, object]:
+            during_status()
+            return dict(self.STATUS)
+
+        with (
+            patch.object(portal.network_manager, "current_status", side_effect=status),
+            patch.object(portal.network_manager, "ensure_hotspot") as ensure_hotspot,
+        ):
+            portal._run_recovery_cycle()
+        return ensure_hotspot
+
+    def test_hotspot_starts_when_nothing_else_happened(self) -> None:
+        self.run_cycle().assert_called_once()
+
+    def test_decision_is_dropped_after_a_user_operation(self) -> None:
+        def user_operation() -> None:
+            with portal._user_operation():
+                pass
+
+        self.run_cycle(user_operation).assert_not_called()
+
+    def test_decision_is_dropped_when_a_configuration_has_started(self) -> None:
+        self.run_cycle(
+            lambda: portal._begin_provisioning("wifi", "prova", "wlan0")
+        ).assert_not_called()
+
+
+class ScanStateTests(AppStateTestCase):
+    def test_unexpected_error_never_leaves_the_scan_running(self) -> None:
+        self.assertTrue(portal._begin_scan())
+        self.assertFalse(portal._begin_scan())
+        with (
+            patch.object(portal, "_scan_networks_with_hotspot_paused", side_effect=ValueError("x")),
+            patch.object(portal.time, "sleep"),
+            patch.object(portal.app.logger, "exception"),
+        ):
+            portal._run_full_wifi_scan_cycle("wlan0")
+        self.assertEqual(portal.wifi_scan_state["state"], "error")
+        portal._set_scan_state(state="idle", last_error=None)
 
 
 class HotspotActivityTests(AppStateTestCase):

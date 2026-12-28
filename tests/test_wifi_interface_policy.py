@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import tempfile
 import unittest
+from pathlib import Path
 from subprocess import CompletedProcess
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from services.network_manager import NetworkManagerService
+from tests.fake_nmcli import FakeNmcli
 
 
 class WifiInterfacePolicyTests(unittest.TestCase):
@@ -13,6 +16,8 @@ class WifiInterfacePolicyTests(unittest.TestCase):
         config = SimpleNamespace(
             client_wifi_interface="wlan0",
             hotspot_interface="wlan0",
+            hotspot_connection_name="Pi Setup AP",
+            hotspot_ssid="Pi-Setup",
             connection_wait_seconds=45,
         )
         self.service = NetworkManagerService(config)  # type: ignore[arg-type]
@@ -204,72 +209,28 @@ class WifiInterfacePolicyTests(unittest.TestCase):
         )
         self.assertEqual(connected, "setup-altra-rete")
 
-    def test_separate_client_radio_keeps_hotspot_during_stability_check(self) -> None:
+    def configure_open_network(self, interface: str) -> None:
         payload = {
             "ssid": "Rete display",
-            "wifi_interface": "wlan1",
+            "wifi_interface": interface,
             "security_mode": "open",
         }
+        devices = ("wlan0", "wlan1") if interface == "wlan1" else ("wlan0",)
         with (
-            patch.object(
-                self.service,
-                "_wifi_device_names",
-                return_value={"wlan0", "wlan1"},
-            ),
-            patch.object(
-                self.service,
-                "_connection_exists",
-                return_value=False,
-            ),
-            patch.object(
-                self.service,
-                "_run_nmcli",
-                return_value=CompletedProcess(["nmcli"], 0, "", ""),
-            ),
-            patch.object(
-                self.service,
-                "connectivity",
-                return_value="full",
-            ),
-            patch.object(self.service, "stop_hotspot") as stop_hotspot,
+            tempfile.TemporaryDirectory() as directory,
+            patch("services.network_manager.subprocess.run", FakeNmcli(wifi_devices=devices)),
         ):
-            result = self.service.configure_wifi(payload)
+            self.service.keyfile_directory = Path(directory)
+            self.assertTrue(self.service.configure_wifi(payload).success)
 
-        self.assertTrue(result.success)
+    def test_separate_client_radio_keeps_hotspot_during_stability_check(self) -> None:
+        with patch.object(self.service, "stop_hotspot") as stop_hotspot:
+            self.configure_open_network("wlan1")
         stop_hotspot.assert_not_called()
 
     def test_shared_client_radio_stops_hotspot_before_connection(self) -> None:
-        payload = {
-            "ssid": "Rete display",
-            "wifi_interface": "wlan0",
-            "security_mode": "open",
-        }
-        with (
-            patch.object(
-                self.service,
-                "_wifi_device_names",
-                return_value={"wlan0"},
-            ),
-            patch.object(
-                self.service,
-                "_connection_exists",
-                return_value=False,
-            ),
-            patch.object(
-                self.service,
-                "_run_nmcli",
-                return_value=CompletedProcess(["nmcli"], 0, "", ""),
-            ),
-            patch.object(
-                self.service,
-                "connectivity",
-                return_value="full",
-            ),
-            patch.object(self.service, "stop_hotspot") as stop_hotspot,
-        ):
-            result = self.service.configure_wifi(payload)
-
-        self.assertTrue(result.success)
+        with patch.object(self.service, "stop_hotspot") as stop_hotspot:
+            self.configure_open_network("wlan0")
         stop_hotspot.assert_called_once_with()
 
 

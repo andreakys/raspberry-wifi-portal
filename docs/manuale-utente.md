@@ -11,8 +11,8 @@
 
 ## VT Network Manager
 
-Versione documento: 1.20.0
-Data: 30 luglio 2026
+Versione documento: 1.21.0
+Data: 28 dicembre 2026
 
 ## 1. Scopo
 
@@ -45,6 +45,25 @@ Il sistema crea un hotspot temporaneo chiamato `Pi-Setup` quando il Raspberry no
 - installazione non interattiva per provisioning ripetibili
 - servizio `systemd` per avvio automatico
 - server TCP locale di sola lettura con riepilogo rete ogni 30 secondi
+- esito delle configurazioni mostrato in tempo reale
+- ripristino automatico della rete precedente se una modifica non funziona
+- file di diagnostica scaricabile, senza password
+
+### Novita' della versione 1.21.0
+
+La versione 1.21.0 migliora sicurezza, affidabilita' e chiarezza dei messaggi:
+
+- le password Wi-Fi e dell'hotspot non passano piu' dalla riga di comando di `nmcli`: vengono scritte in un file leggibile solo da `root`
+- dopo 5 password sbagliate il login si blocca per 60 secondi; la sessione dura al massimo 12 ore
+- i comandi del portale non possono essere inviati da altri siti web aperti nello stesso browser
+- la pagina di configurazione mostra da sola l'esito, con una spiegazione in italiano; l'esito resta visibile anche nella pagina principale
+- se una nuova rete Wi-Fi non funziona, il dispositivo torna al collegamento che stava usando
+- se un nuovo indirizzo IP non funziona, viene ripristinata la configurazione precedente; indirizzo, prefisso e gateway incoerenti vengono rifiutati prima di essere applicati
+- la gestione automatica non annulla piu' un'operazione appena fatta a mano
+- `Mantieni 10 min` non scollega piu' chi sta usando `Pi-Setup`
+- la pagina principale si apre senza avviare una scansione Wi-Fi e con molti meno comandi di sistema
+- il file `Diagnostica` raccoglie stato della rete e log, senza password, per l'assistenza
+- se un aggiornamento non riesce, l'installer ripristina la versione precedente
 
 ## 3. Requisiti
 
@@ -148,6 +167,8 @@ L'installer:
 - crea il file `/etc/raspberry-wifi-portal/portal.env`
 - conserva `portal.env` durante reinstallazioni e aggiornamenti
 - puo' essere rilanciato anche da `/opt/raspberry-wifi-portal`
+- se qualcosa va storto durante un aggiornamento, ripristina la versione precedente
+- con `--generate-hotspot-password` genera una password hotspot diversa per ogni dispositivo e la stampa alla fine: va riportata sull'etichetta del display
 - accetta opzioni `--ssid`, `--password`, `--portal-password`, `--port`, `--profile`, `--skip-apt` e `--no-start`
 - registra e avvia il servizio
 
@@ -177,6 +198,7 @@ PORTAL_TITLE=VT Network Manager
 APP_VERSION=
 PORTAL_PASSWORD=password-di-accesso-al-portale
 PORTAL_SESSION_SECRET=chiave-sessione-generata
+PORTAL_SESSION_HOURS=12
 NETWORK_STATUS_TCP_ENABLED=true
 NETWORK_STATUS_TCP_PORT=6001
 NETWORK_STATUS_TCP_INTERVAL_SECONDS=30
@@ -354,7 +376,11 @@ Per un indirizzo statico usa il formato:
 192.168.1.50/24
 ```
 
-Gateway e DNS sono opzionali. I DNS possono essere separati da virgola, spazio o punto e virgola.
+Il prefisso `/24` e' obbligatorio ed equivale alla maschera `255.255.255.0`. Gateway e DNS sono opzionali. Il gateway deve appartenere alla stessa rete dell'indirizzo. I DNS possono essere separati da virgola, spazio o punto e virgola.
+
+Dopo `Applica configurazione IP` una pagina mostra l'esito. Con un indirizzo statico contiene anche il link al nuovo indirizzo del portale: usalo se la pagina smette di aggiornarsi. Se la nuova configurazione non si attiva, per esempio perche' il DHCP non risponde, il dispositivo ripristina quella precedente.
+
+Attenzione: un indirizzo statico formalmente corretto ma sbagliato per quella rete viene accettato. Controlla sempre i valori con chi gestisce la rete.
 
 Il MAC address identifica la scheda di rete anche quando l'indirizzo IP cambia. `eth0` identifica la LAN cablata, `wlan0` la radio Wi-Fi integrata e `wlan1` il dongle USB quando presente. Se il dongle non e' collegato, wlan1 non viene mostrata.
 
@@ -420,6 +446,7 @@ http://192.168.4.1
 ```
 
 Il portale mostra prima la pagina di accesso. Inserisci la password `PORTAL_PASSWORD`. Usa il pulsante `Mostra` se vuoi controllare la password digitata prima di entrare.
+Dopo 5 password sbagliate l'accesso da quel telefono o PC si blocca per 60 secondi. Dopo 12 ore il portale chiede di nuovo la password.
 In alto viene mostrata anche la versione applicazione: usala per verificare che il Raspberry stia eseguendo davvero l'ultima release installata.
 
 Se hai usato l'installazione guidata e hai lasciato vuota la password portale, lo script ne ha generata una automaticamente e l'ha stampata alla fine dell'installazione. La puoi ritrovare o cambiare in:
@@ -473,6 +500,8 @@ Flusso consigliato per la documentazione utente:
 
 La scheda accesso si trova in fondo alla pagina principale, dopo le sezioni operative di rete e Wi-Fi.
 
+Nella stessa sezione, `Diagnostica` scarica un file di testo con stato della rete, profili salvati e log recenti. Le password di portale e hotspot vengono nascoste. Il file contiene nomi delle reti e indirizzi: invialo solo all'assistenza.
+
 ### 7.4 Temperatura del display e riavvio
 
 Nella parte alta del portale viene mostrata la `Temperatura dispositivo`, letta dal sensore termico della scheda. Se il dato non e' disponibile, viene mostrato `n/d`.
@@ -496,7 +525,7 @@ Il pulsante `Riavvia` esegue un reboot del Raspberry tramite `systemctl reboot`.
 
 Nella sezione `Reti visibili` premi `Scansiona reti`.
 
-Il dispositivo usa sempre l'interfaccia radio selezionata nel form `Configura collegamento Wi-Fi` e aggiorna la lista senza ricaricare tutta la pagina. Toccando una rete rilevata, il campo `SSID` viene compilato automaticamente.
+Il dispositivo usa sempre l'interfaccia radio selezionata nel form `Configura collegamento Wi-Fi` e aggiorna la lista senza ricaricare tutta la pagina. Toccando una rete rilevata, i campi `SSID` e `Sicurezza` vengono compilati automaticamente. All'apertura la pagina mostra le ultime reti note: premi `Scansiona reti` per aggiornarle.
 
 La lista mostra tutte le celle Wi-Fi rilevate da NetworkManager, anche quelle con segnale debole. Se piu' access point trasmettono lo stesso SSID, vengono mostrati separatamente con segnale, canale e BSSID quando disponibili. Quando l'elenco e' lungo, il riquadro resta compatto e puoi scorrere solo la lista delle reti senza perdere il resto della pagina.
 
@@ -576,7 +605,9 @@ Per sicurezza il portale non mostra come eliminabili i profili di sistema non cr
 4. Con il dongle, mantiene Pi-Setup su wlan0 e usa wlan1 per il tentativo.
 5. Tenta la connessione alla rete indicata.
 6. Se wlan1 resta stabile per 30 secondi, spegne automaticamente Pi-Setup.
-7. Se il tentativo fallisce, il portale resta o torna disponibile per un nuovo tentativo.
+7. Se il tentativo fallisce, il dispositivo torna alla rete che stava usando; se non ne usava nessuna, `Pi-Setup` resta o torna disponibile per un nuovo tentativo.
+
+La pagina mostra l'esito da sola finche' il telefono resta collegato. Se hai perso `Pi-Setup`, ricollegati quando ricompare e riapri il portale: in alto trovi `Ultima configurazione` con il motivo.
 
 Nota: usando una sola interfaccia Wi-Fi, il telefono perde la rete `Pi-Setup` durante il tentativo di connessione. Con due interfacce separate, l'hotspot puo' restare attivo mentre l'altra radio prova la rete finale.
 
@@ -627,7 +658,8 @@ sudo ./scripts/uninstall.sh
 - verifica `SSID` e password
 - controlla il metodo EAP corretto
 - controlla certificati e percorsi file in caso di `TLS`
-- leggi i log del servizio
+- leggi il messaggio `Ultima configurazione` in alto nel portale
+- scarica il file `Diagnostica` e invialo all'assistenza
 
 ### La rete aziendale usa un captive portal
 

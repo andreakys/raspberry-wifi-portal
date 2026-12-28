@@ -14,6 +14,10 @@ fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+if [[ ! "${PROFILE_NAME}" =~ ^(stable|balanced|unstable)$ ]]; then
+  echo "Profilo non valido: ${PROFILE_NAME} (usa stable, balanced o unstable)"
+  exit 1
+fi
 PROFILE_PATH="${PROJECT_DIR}/deploy/profiles/${PROFILE_NAME}.env"
 TARGET_DIR="/etc/raspberry-wifi-portal"
 TARGET_FILE="${TARGET_DIR}/portal.env"
@@ -24,7 +28,9 @@ if [[ ! -f "${PROFILE_PATH}" ]]; then
 fi
 
 mkdir -p "${TARGET_DIR}"
-touch "${TARGET_FILE}"
+if [[ ! -f "${TARGET_FILE}" ]]; then
+  install -m 600 /dev/null "${TARGET_FILE}"
+fi
 
 set_kv() {
   local key="$1"
@@ -37,8 +43,8 @@ set_kv() {
   fi
 }
 
-while IFS='=' read -r key value; do
-  [[ -z "${key}" ]] && continue
+while IFS='=' read -r key value || [[ -n "${key:-}" ]]; do
+  [[ -z "${key}" || "${key}" == \#* ]] && continue
   set_kv "${key}" "${value}"
 done < "${PROFILE_PATH}"
 

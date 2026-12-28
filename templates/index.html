@@ -16,10 +16,12 @@
             <span class="version-badge">Versione {{ app_version }}</span>
           </div>
           <div class="topbar-actions">
-            <form method="post" action="/system/reboot" onsubmit="return confirm('Riavviare il dispositivo adesso? Il portale non sara disponibile per circa un minuto.');">
+            <form method="post" action="/system/reboot" onsubmit="return confirm('Riavviare il dispositivo adesso? Il portale non sara\' disponibile per circa un minuto.');">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
               <button type="submit" class="utility-button danger-button">Riavvia</button>
             </form>
             <form method="post" action="/logout">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
               <button type="submit" class="utility-button">Esci</button>
             </form>
           </div>
@@ -28,6 +30,20 @@
         <p class="lead">
           Gestisci hotspot, Wi-Fi client, LAN cablata e indirizzi IP del tuo Display.
         </p>
+        {% if provisioning.state == "running" %}
+        <div class="message info" role="status">{{ provisioning.message }}</div>
+        {% elif provisioning.state in ["success", "error"] %}
+        <div class="message {{ provisioning.state }}" role="status">
+          <strong>Ultima configurazione{% if provisioning.interface %} ({{ provisioning.interface }}){% endif %}:</strong>
+          {{ provisioning.message }}
+        </div>
+        {% endif %}
+        {% if network_message %}
+        <div class="message success" role="status">{{ network_message }}</div>
+        {% endif %}
+        {% if network_error %}
+        <div class="message error" role="alert">{{ network_error }}</div>
+        {% endif %}
         <div class="status-grid">
           <article>
             <span class="label">Pi-Setup</span>
@@ -38,7 +54,7 @@
             <span class="label">Radio Wi-Fi client</span>
             <strong>{{ status.client_wifi_interface_label }}</strong>
             <small>
-              {{ status.client_wifi_interface_state }}
+              {{ status.client_wifi_interface_state|italiano }}
               {% if status.dual_wifi_client_policy %} - dongle USB prioritario{% endif %}
             </small>
           </article>
@@ -61,7 +77,7 @@
           </article>
           <article>
             <span class="label">Connettivita'</span>
-            <strong>{{ status.connectivity }}</strong>
+            <strong>{{ status.connectivity|connettivita }}</strong>
           </article>
           <article class="temperature-card temperature-{{ status.board_temperature.level }}">
             <span class="label">Temperatura dispositivo</span>
@@ -70,7 +86,7 @@
           </article>
           <article>
             <span class="label">Portale</span>
-            <strong>{{ portal_address }}</strong>
+            <strong>{{ portal_location }}</strong>
           </article>
           <article>
             <span class="label">Versione</span>
@@ -93,6 +109,7 @@
               action="/hotspot/restart"
               onsubmit="return confirm('Attivare Pi-Setup per {{ manual_hotspot_minutes }} minuti? La radio integrata potrebbe lasciare temporaneamente la rete client.');"
             >
+              <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
               <button type="submit" class="utility-button">
                 {% if status.hotspot_active %}Mantieni{% else %}Attiva{% endif %} {{ manual_hotspot_minutes }} min
               </button>
@@ -101,8 +118,9 @@
             <form
               method="post"
               action="/hotspot/stop"
-              onsubmit="return confirm('Spegnere Pi-Setup? Il portale restera raggiungibile dal collegamento alternativo.');"
+              onsubmit="return confirm('Spegnere Pi-Setup? Il portale restera\' raggiungibile dal collegamento alternativo.');"
             >
+              <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
               <button type="submit" class="utility-button danger-button">Spegni</button>
             </form>
             {% endif %}
@@ -116,20 +134,12 @@
           <p>Stato delle interfacce e modifica indirizzo IP per LAN o profili non usati dall'hotspot.</p>
         </div>
 
-        {% if network_message %}
-        <div class="message success">{{ network_message }}</div>
-        {% endif %}
-
-        {% if network_error %}
-        <div class="message error">{{ network_error }}</div>
-        {% endif %}
-
         <div class="interface-list">
           {% for interface in status.interfaces %}
           <article class="interface-item">
             <div>
               <strong>{{ interface.display_name }}</strong>
-              <small>{{ interface.type }} - {{ interface.state }}</small>
+              <small>{{ interface.type }} - {{ interface.state|italiano }}</small>
               <span class="label">MAC address</span>
               <span class="mac-address">{{ interface.mac_address or "n/d" }}</span>
             </div>
@@ -151,7 +161,7 @@
             </div>
             <div>
               <span class="label">Metodo</span>
-              <span>{{ interface.ipv4_method or "n/d" }}</span>
+              <span>{{ interface.ipv4_method|italiano or "n/d" }}</span>
             </div>
             {% if not interface.configurable %}
             <p class="muted full-row">Interfaccia protetta mentre l'hotspot e' attivo.</p>
@@ -163,6 +173,7 @@
         </div>
 
         <form method="post" action="/network/ipv4" class="setup-form ip-form" id="ip-form">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
           <h3>Modifica indirizzo IP</h3>
           <label>
             <span>Interfaccia</span>
@@ -214,10 +225,11 @@
                 <small>
                   {{ connection.type }}
                   {% if connection.device %} - in uso su {{ connection.device }}{% endif %}
-                  {% if connection.autoconnect %} - autoconnect {{ connection.autoconnect }}{% endif %}
+                  {% if connection.autoconnect %} - collegamento automatico {{ "si'" if connection.autoconnect == "yes" else "no" }}{% endif %}
                 </small>
               </div>
               <form method="post" action="/network/connections/delete" onsubmit="return confirm('Eliminare questa connessione salvata? Se risulta in uso, il collegamento potrebbe cadere.');">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                 <input type="hidden" name="connection_name" value="{{ connection.name }}">
                 <button type="submit" class="secondary-button danger-button">Elimina</button>
               </form>
@@ -237,13 +249,14 @@
           </div>
 
           {% if error_message %}
-          <div class="message error">{{ error_message }}</div>
+          <div class="message error" id="setup-error" role="alert">{{ error_message }}</div>
           {% endif %}
 
           <form method="post" action="/configure" class="setup-form" id="setup-form">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
             <label>
               <span>SSID</span>
-              <input type="text" name="ssid" id="ssid-field" placeholder="Nome rete Wi-Fi" required>
+              <input type="text" name="ssid" id="ssid-field" maxlength="32" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="Nome rete Wi-Fi" required>
             </label>
 
             <label>
@@ -255,7 +268,7 @@
                   {% if interface.name == status.client_wifi_interface %}selected{% endif %}
                   {% if not interface.client_selectable %}disabled{% endif %}
                 >
-                  {{ interface.display_name }} - {{ interface.state }}
+                  {{ interface.display_name }} - {{ interface.state|italiano }}
                   {% if interface.connection %} ({{ interface.connection }}){% endif %}
                   {% if not interface.client_selectable %} - riservata all'hotspot{% endif %}
                 </option>
@@ -283,7 +296,7 @@
               <label>
                 <span>Password Wi-Fi</span>
                 <div class="password-field">
-                  <input type="password" name="psk_password" id="password-field" placeholder="Password rete">
+                  <input type="password" name="psk_password" id="password-field" placeholder="Password rete" autocomplete="off" maxlength="64">
                   <button type="button" class="password-toggle" data-password-toggle="password-field">Mostra</button>
                 </div>
               </label>
@@ -376,7 +389,7 @@
           <div class="message {% if full_scan.state == 'error' %}error{% else %}info{% endif %}">
             {{ full_scan.message }}
             {% if full_scan.state == "completed" %}
-            Riconnettiti a {{ hotspot_ssid }} e aggiorna la pagina se non vedi subito l'elenco.
+            Se l'elenco non e' aggiornato, ricarica la pagina.
             {% endif %}
           </div>
           {% endif %}
@@ -388,7 +401,7 @@
 
           <div class="network-list" id="network-list">
             {% for network in networks %}
-            <button type="button" class="network-item" data-ssid="{{ network.ssid|e }}">
+            <button type="button" class="network-item" data-ssid="{{ network.ssid|e }}" data-security="{{ network.security|e }}">
               <span>{{ network.ssid }}</span>
               <small>
                 {{ network.security or "Open" }} - segnale {{ network.signal or "?" }}
@@ -426,6 +439,13 @@
           <div class="document-link-group">
             <a class="secondary-link" href="/access-sheet" target="_blank" rel="noopener">Apri</a>
             <a class="secondary-button button-link" href="/documents/access-sheet.pdf">Scarica PDF</a>
+          </div>
+          <div>
+            <strong>Diagnostica</strong>
+            <small>File di testo con stato della rete e log, senza password, da inviare all'assistenza.</small>
+          </div>
+          <div class="document-link-group">
+            <a class="secondary-button button-link" href="/documents/diagnostics.txt">Scarica file</a>
           </div>
         </div>
       </section>
@@ -474,6 +494,10 @@
       async function refreshRecoveryStatus() {
         try {
           const response = await fetch("/api/recovery", { cache: "no-store" });
+          if (response.status === 401) {
+            window.location.reload();
+            return;
+          }
           if (!response.ok) {
             return;
           }
@@ -493,6 +517,7 @@
       }
 
       window.setInterval(refreshRecoveryStatus, 5000);
+      document.getElementById("setup-error")?.scrollIntoView({ block: "center" });
 
       function syncVisibility() {
         const mode = securityMode.value;
@@ -521,6 +546,14 @@
         document.querySelectorAll(".network-item").forEach((button) => {
           button.addEventListener("click", () => {
             ssidField.value = button.dataset.ssid;
+            const security = button.dataset.security || "";
+            if (security.includes("802.1X")) {
+              securityMode.value = "enterprise";
+            } else {
+              securityMode.value = security ? "psk" : "open";
+            }
+            syncVisibility();
+            ssidField.scrollIntoView({ behavior: "smooth", block: "center" });
           });
         });
       }
@@ -550,7 +583,7 @@
           const channel = network.chan ? ` - canale ${escapeHtml(network.chan)}` : "";
           const bssid = network.bssid ? ` - ${escapeHtml(network.bssid)}` : "";
           return `
-            <button type="button" class="network-item" data-ssid="${ssid}">
+            <button type="button" class="network-item" data-ssid="${ssid}" data-security="${escapeHtml(network.security || "")}">
               <span>${ssid}</span>
               <small>${security} - segnale ${signal}${channel}${bssid}</small>
             </button>
@@ -606,7 +639,8 @@
               body: JSON.stringify({ wifi_interface: wifiInterface.value }),
             });
             if (!response.ok) {
-              throw new Error("full-scan-failed");
+              const failure = await response.json().catch(() => ({}));
+              throw new Error(failure.message || "");
             }
             scanStatus.textContent = `Scansione avviata. Attendi 20-30 secondi, ricollegati a ${scanContext.hotspotSsid} e aggiorna questa pagina.`;
             return;
@@ -614,14 +648,14 @@
 
           const params = new URLSearchParams({ wifi_interface: wifiInterface.value });
           const response = await fetch(`/api/networks?${params.toString()}`, { credentials: "same-origin" });
-          if (!response.ok) {
-            throw new Error("scan-failed");
-          }
           const data = await response.json();
+          if (!response.ok) {
+            throw new Error(data.message || "");
+          }
           renderNetworks(data.networks || []);
           scanStatus.textContent = data.message || `Scansione completata: ${(data.networks || []).length} reti trovate.`;
         } catch (error) {
-          scanStatus.textContent = "Scansione non riuscita. Riprova tra qualche secondo.";
+          scanStatus.textContent = `Scansione non riuscita. ${error.message || "Riprova tra qualche secondo."}`;
         } finally {
           scanButton.disabled = false;
         }

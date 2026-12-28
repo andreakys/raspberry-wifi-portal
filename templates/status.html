@@ -10,49 +10,74 @@
     <main class="page-shell narrow">
       <section class="hero-card">
         {% include "_brand.html" %}
-        <p class="eyebrow">{{ status_eyebrow or "Esito configurazione" }}</p>
+        <p class="eyebrow">{{ status_eyebrow }}</p>
         <span class="version-badge">Versione {{ app_version }}</span>
-        <h1>
-          {% if status_title %}
-          {{ status_title }}
-          {% else %}
-          {% if pending %}
-          Cambio rete in corso
-          {% elif success %}
-          Connessione aggiornata
-          {% else %}
-          Configurazione non riuscita
-          {% endif %}
-          {% endif %}
-        </h1>
-        <p class="lead">{{ message }}</p>
+        <h1 id="status-title">{{ status_title }}</h1>
+        <p class="lead" id="status-message" role="status" aria-live="polite">{{ message }}</p>
+
+        {% if detail %}
+        <div class="message error">{{ detail }}</div>
+        {% endif %}
 
         {% if pending %}
-        <p class="lead">
-          Tra pochi secondi il telefono perdera' la rete <strong>Pi-Setup</strong>. Se la configurazione fallisce,
-          l'hotspot verra' riattivato e potrai ricollegarti a questo portale.
+        <p class="lead" id="status-hint">
+          {% if loses_hotspot %}
+          Tra pochi secondi il telefono perdera' la rete <strong>{{ hotspot_ssid }}</strong>.
+          Se la prova riesce, <strong>{{ hotspot_ssid }}</strong> resta spento e il dispositivo si trova sulla nuova rete.
+          Se fallisce, <strong>{{ hotspot_ssid }}</strong> torna entro un paio di minuti: ricollegati e riapri il portale per leggere il motivo.
+          {% elif new_url %}
+          Se questa pagina non si aggiorna, apri il portale al nuovo indirizzo:
+          <a href="{{ new_url }}">{{ new_url }}</a>
+          {% elif address_may_change %}
+          Se questa pagina non si aggiorna, il dispositivo ha ricevuto un altro indirizzo IP:
+          cercalo nel router oppure usa {{ hotspot_ssid }}.
+          {% else %}
+          Questa pagina si aggiorna da sola con l'esito.
+          {% endif %}
         </p>
-        {% endif %}
 
         <div class="status-grid">
           <article>
-            <span class="label">Connessione</span>
-            <strong>{{ connection_name or "n/d" }}</strong>
+            <span class="label">Interfaccia</span>
+            <strong>{{ interface_label or "n/d" }}</strong>
           </article>
           <article>
-            <span class="label">Interfaccia radio</span>
-            <strong>{{ interface_label or interface or "n/d" }}</strong>
-          </article>
-          <article>
-            <span class="label">Connettivita'</span>
-            <strong>{{ connectivity or "n/d" }}</strong>
+            <span class="label">Profilo</span>
+            <strong id="status-connection">In attesa</strong>
           </article>
         </div>
+        {% endif %}
 
         <div class="actions">
           <a href="/" class="secondary-link">Torna al portale</a>
         </div>
       </section>
     </main>
+    {% if pending %}
+    <script>
+      async function refreshOutcome() {
+        try {
+          const response = await fetch("/api/provisioning", { cache: "no-store" });
+          if (response.ok) {
+            const outcome = await response.json();
+            if (outcome.state === "success" || outcome.state === "error") {
+              const succeeded = outcome.state === "success";
+              document.getElementById("status-title").textContent = succeeded
+                ? "Configurazione riuscita"
+                : "Configurazione non riuscita";
+              document.getElementById("status-message").textContent = outcome.message;
+              document.getElementById("status-connection").textContent = outcome.connection_name || "n/d";
+              document.getElementById("status-hint").classList.add("hidden");
+              return;
+            }
+          }
+        } catch (_error) {
+          // Durante il cambio di rete il portale puo' non rispondere: si riprova.
+        }
+        window.setTimeout(refreshOutcome, 3000);
+      }
+      window.setTimeout(refreshOutcome, 3000);
+    </script>
+    {% endif %}
   </body>
 </html>

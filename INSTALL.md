@@ -59,6 +59,8 @@ Opzioni utili:
 ```text
 --ssid VALUE        Imposta l'SSID dell'hotspot temporaneo
 --password VALUE    Imposta la password dell'hotspot temporaneo
+--generate-hotspot-password
+                    Genera una password hotspot diversa per questo dispositivo
 --portal-password VALUE
                     Imposta la password di accesso al portale web
 --port VALUE        Imposta la porta HTTP del portale
@@ -101,7 +103,8 @@ sudo ./scripts/install.sh --profile balanced
 
 Rilanciare `install.sh` direttamente da `/opt/raspberry-wifi-portal` reinstalla la versione gia' presente, ma non scarica aggiornamenti da GitHub.
 
-Le opzioni passate allo script aggiornano solo i valori corrispondenti.
+Le opzioni passate allo script aggiornano solo i valori corrispondenti. Con `--interactive`, premere Invio mantiene i valori gia' configurati.
+Se l'aggiornamento non riesce, per esempio perche' manca Internet, lo script ripristina la versione precedente e riavvia il servizio.
 Se il file contiene ancora un vecchio titolo di default, come `Raspberry Pi Wi-Fi Setup`, `Wi-Fi Setup` o `Pi Network Manager`, l'installer lo migra a `VT Network Manager`.
 
 Se l'interfaccia non cambia dopo un aggiornamento:

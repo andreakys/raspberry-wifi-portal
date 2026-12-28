@@ -19,13 +19,17 @@ def build_network_status_line(snapshot: dict[str, Any]) -> str:
     if not isinstance(interfaces, list):
         interfaces = []
 
-    ethernet = next(
-        (
-            item
-            for item in interfaces
-            if isinstance(item, dict) and item.get("name") == "eth0"
-        ),
-        {},
+    ethernet_interfaces = [
+        item
+        for item in interfaces
+        if isinstance(item, dict)
+        and (item.get("name") == "eth0" or item.get("type") == "ethernet")
+    ]
+    # eth0 when present, otherwise the first LAN port whatever its name is.
+    ethernet = min(
+        ethernet_interfaces,
+        key=lambda item: (item.get("name") != "eth0", str(item.get("name", ""))),
+        default={},
     )
     fields = [
         f"internet: {'si' if snapshot.get('internet_available') else 'no'}",
